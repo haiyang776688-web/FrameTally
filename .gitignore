@@ -1,0 +1,23 @@
+# 缓存与日志
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# 本机数据（不随仓库分发）
+data/
+dist/
+build/
+*.spec.bak
+
+# 第三方二进制（请按 README 自行放置 ffmpeg）
+bin/
+*.exe
+
+# 本机运行残留
+*.log
+selftest.log
+.DS_Store
+Thumbs.db

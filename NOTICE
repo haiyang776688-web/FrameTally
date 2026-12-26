@@ -1,0 +1,14 @@
+No Claude
+=========
+
+This project is a "No Claude" project. Its source code, documentation, commit
+history, issues and pull requests are not produced with Anthropic Claude, and
+contributors must not use Claude to generate or assist in producing any code,
+documentation, issue or pull request for this repository.
+
+本项目是 No Claude 项目：本仓库的源代码、文档、提交记录、Issue 与 Pull Request
+均不使用 Anthropic Claude 生成或协助生成；贡献者请勿使用 Claude 为本仓库产出
+代码、文档、Issue 或 Pull Request。
+
+Third-party components and their licenses are listed in THIRD_PARTY_NOTICES.md.
+The project itself is licensed under AGPL-3.0 (see LICENSE).
