@@ -56,7 +56,9 @@ from ui_common import (
 )
 
 APP_NAME = "剪辑团队交付系统"
+APP_BRAND = "FrameTally"
 APP_TAGLINE = "素材领取 · 成片交付 · 条数台账 · 客户群累计"
+PROJECT_URL = "https://github.com/haiyang776688-web/FrameTally"
 
 C_BLUE = "#2563eb"
 C_GREEN = "#059669"
@@ -201,6 +203,21 @@ def mk_item(text, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCent
         it.setFont(f)
     it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
     return it
+
+
+# 统计表中属于界面状态/默认档位的取值才翻译，客户群名、人员名、备注等业务数据保持原样
+_TABLE_UI_TOKENS = {
+    "号主自剪", "剪辑交付", "未归类", "待确认", "已锁定", "已退回", "已返修",
+    "高剪", "中剪", "普剪", "高剪条数", "中剪条数", "普剪条数",
+    "剪辑师", "剪辑师 + 自剪", "合计", "首单",
+}
+_TABLE_UI_RE = re.compile(r"^(?:复购\d+|共 \d+ 人|\d+个月|\d+天|.+（至 \d{4}-\d{2}-\d{2}）)$")
+
+
+def tr_cell(v):
+    if isinstance(v, str) and (v in _TABLE_UI_TOKENS or _TABLE_UI_RE.match(v)):
+        return i18n.tr(v)
+    return v
 
 
 def style_table(t: QTableWidget, stretch_col=None):
@@ -1552,7 +1569,7 @@ class TaskHallTab(QWidget):
                     if not it["real_exists"]:
                         st_text += " · 目标缺失"
                         st_color = C_RED
-                    si = mk_item(st_text, color=st_color, bold=urgent or bool(_my_tag_txt))
+                    si = mk_item(i18n.tr(st_text), color=st_color, bold=urgent or bool(_my_tag_txt))
                     if _my_tag_txt:
                         si.setToolTip(
                             f"我的个人标签：{_my_tag_txt}\n"
@@ -1578,6 +1595,10 @@ class TaskHallTab(QWidget):
             t.blockSignals(False)
             t.setUpdatesEnabled(True)
             self._filling = False
+        try:
+            qt_i18n.translate_tree(t)
+        except Exception:
+            pass
         if not items:
             self._sync_header_check()
             self._update_batch_bar()
@@ -3535,11 +3556,11 @@ class HistoryCardWall(QWidget):
                    + (f"备注：{o.get('note')}\n" if o.get("note") else "")
                    + "双击卡片可直接用系统播放器查看该成片")
         card.bind(
-            source_text="号主自剪" if o.get("source") == "owner_self" else "剪辑交付",
+            source_text=i18n.tr("号主自剪") if o.get("source") == "owner_self" else i18n.tr("剪辑交付"),
             version_text=f"V{ver}",
             group_text=order_group_name(o),
-            tier_text=o.get("tier") or "",
-            count_text=f"{cnt} 条",
+            tier_text=i18n.tr(o.get("tier") or ""),
+            count_text=i18n.tr(f"{cnt} 条"),
             status_text=o.get("statusText") or "",
             status_color=st_color,
             dur_text=billing.fmt_duration(o.get("durationSec") or 0),
@@ -4817,7 +4838,7 @@ class DeliverTab(QWidget):
             t.setCellWidget(r, 2, gcb)
             t.setCellWidget(r, 3, self._make_info_widget(r))
             t.setItem(r, 4, mk_item(billing.fmt_duration(row["duration"])))
-            t.setItem(r, 5, mk_item(f"{billing.fmt_count(row['count'])} 条", bold=True, align=Qt.AlignmentFlag.AlignCenter))
+            t.setItem(r, 5, mk_item(i18n.tr(f"{billing.fmt_count(row['count'])} 条"), bold=True, align=Qt.AlignmentFlag.AlignCenter))
             t.setItem(r, 6, mk_item(human_size(row["size"]), color=C_GRAY))
             w = QWidget()
             h = QHBoxLayout(w)
@@ -4842,7 +4863,7 @@ class DeliverTab(QWidget):
                 row["count"] = billing.count_for(text, row["duration"])
                 it = self.file_table.item(idx, 5)
                 if it:
-                    it.setText(f"{billing.fmt_count(row['count'])} 条")
+                    it.setText(i18n.tr(f"{billing.fmt_count(row['count'])} 条"))
                 self._update_summary()
 
     def _remove_row(self, idx):
@@ -7475,9 +7496,9 @@ class RecycleDialog(QDialog):
             t.setItem(r, 0, mk_item(str(rec.get("orderId") or ""), color=C_GRAY))
             t.setItem(r, 1, mk_item(str(rec.get("groupName") or ""), bold=True))
             t.setItem(r, 2, mk_item(str(rec.get("editor") or "")))
-            t.setItem(r, 3, mk_item(str(rec.get("tier") or "")))
+            t.setItem(r, 3, mk_item(tr_cell(str(rec.get("tier") or ""))))
             cnt = billing.fmt_count(rec.get("count"))
-            t.setItem(r, 4, mk_item(f"{cnt} 条"))
+            t.setItem(r, 4, mk_item(i18n.tr(f"{cnt} 条")))
             dt = str(rec.get("deletedAt") or "")[:16].replace("T", " ")
             t.setItem(r, 5, mk_item(dt, color=C_GRAY))
             t.setItem(r, 6, mk_item(str(rec.get("deletedBy") or ""), color=C_GRAY))
@@ -7861,7 +7882,13 @@ class StatsTab(QWidget):
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        l1 = QLabel(f"表 1 · 剪辑师月总数（本月已锁定成片 / 条数；{'/'.join(billing.TIERS)}按交付所选档位分档；含号主自剪；已退回单列，不计入待确认）")
+        if i18n.is_en():
+            _tiers_en = "/".join(i18n.tr(t) for t in billing.TIERS)
+            _l1_txt = (f"Table 1 · Editor monthly total (locked clips/items this month; by tier {_tiers_en}; "
+                       f"includes owner self-edit; returned orders listed separately, not counted as pending)")
+        else:
+            _l1_txt = f"表 1 · 剪辑师月总数（本月已锁定成片 / 条数；{'/'.join(billing.TIERS)}按交付所选档位分档；含号主自剪；已退回单列，不计入待确认）"
+        l1 = QLabel(_l1_txt)
         l1.setStyleSheet("font-weight:600;color:#334155;")
         row1.addWidget(l1, 1)
         self.btn_win1 = QPushButton("独立窗口")
@@ -7879,10 +7906,17 @@ class StatsTab(QWidget):
         row1b.setSpacing(8)
         _base0 = billing.base_tier_name()
         _w0 = billing.TIER_WEIGHTS
-        _wtxt0 = "、".join(f"{t} 1 条 = {_w0.get(t, 1):g} 条" for t in billing.TIERS)
-        l1b = QLabel(f"表 1-B · 剪辑师当日剪辑条数（按首次交片日＝当日统计日期，只记当天新增的单；\n"
-                     f"昨天提交、今天返修重交或改档的不记今日；仅已锁定单，含号主自剪；"
-                     f"折算{_base0}：{_wtxt0}；最终条数以{_base0}总条数呈现）")
+        if i18n.is_en():
+            _wtxt0 = " / ".join(f"{i18n.tr(t)} ×{_w0.get(t, 1):g}" for t in billing.TIERS)
+            _l1b_txt = (f"Table 1-B · Editor daily converted items (by first delivery date = selected day; only orders added that day;\n"
+                        f"yesterday's orders re-delivered or re-tiered today are not counted here; locked orders only, incl. owner self-edit; "
+                        f"conversion basis {i18n.tr(_base0)}: {_wtxt0}; final total shown in {i18n.tr(_base0)} items)")
+        else:
+            _wtxt0 = "、".join(f"{t} 1 条 = {_w0.get(t, 1):g} 条" for t in billing.TIERS)
+            _l1b_txt = (f"表 1-B · 剪辑师当日剪辑条数（按首次交片日＝当日统计日期，只记当天新增的单；\n"
+                        f"昨天提交、今天返修重交或改档的不记今日；仅已锁定单，含号主自剪；"
+                        f"折算{_base0}：{_wtxt0}；最终条数以{_base0}总条数呈现）")
+        l1b = QLabel(_l1b_txt)
         l1b.setStyleSheet("font-weight:600;color:#334155;")
         l1b.setWordWrap(True)
         row1b.addWidget(l1b, 1)
@@ -8181,9 +8215,13 @@ class StatsTab(QWidget):
                         it.setToolTip("双击填写备注，回车或点其它位置自动保存到共享盘")
                         t.setItem(r, c, it)
                     else:
-                        t.setItem(r, c, mk_item(v, bold=(c == 0)))
+                        t.setItem(r, c, mk_item(tr_cell(v), bold=(c == 0)))
         finally:
             t.blockSignals(False)
+        try:
+            qt_i18n.translate_tree(t)
+        except Exception:
+            pass
         try:
             # 单元格控件高度 = 行高 - 8：操作列按钮需要约 34 → 行高 46；纯文字表 40
             t.verticalHeader().setDefaultSectionSize(46 if row_action else 40)
@@ -9658,13 +9696,25 @@ class AdminCenterTab(QWidget):
 
         gb3 = QGroupBox("关于")
         l3 = QVBoxLayout(gb3)
-        about = QLabel(
-            f"剪辑团队交付系统 · 开源版 v{appversion.APP_VERSION}\n"
-            "开源协议：GNU Affero General Public License v3.0（AGPL-3.0），详见仓库 LICENSE 文件。\n"
-            "第三方组件：PySide6 (LGPLv3)、FFmpeg、openpyxl 等，详见 THIRD_PARTY_NOTICES.md。\n"
-            "本软件不联网上传任何业务数据；数据保存在你选择的共享盘/数据目录里（JSON 文件 + 成片文件）。\n"
-            "威胁模型：管理员密码是共享盘内轻量级保护，不能防止能直接改数据目录文件的人。"
-        )
+        if i18n.is_en():
+            about_txt = (
+                f"{APP_BRAND} · Clip Delivery System (Open Source Edition) v{appversion.APP_VERSION}\n"
+                "License: GNU Affero General Public License v3.0 (AGPL-3.0); see LICENSE in the repository.\n"
+                "Third-party components: PySide6 (LGPLv3), FFmpeg, openpyxl, etc. See THIRD_PARTY_NOTICES.md.\n"
+                "This software does not upload business data anywhere; data stays in the shared drive / data folder you chose (JSON files + clip files).\n"
+                "Threat model: the admin password is a lightweight guard inside the shared drive; it cannot stop someone who can edit data files directly.\n"
+                f"Source code: {PROJECT_URL}"
+            )
+        else:
+            about_txt = (
+                f"{APP_BRAND} · {APP_NAME}（开源版） v{appversion.APP_VERSION}\n"
+                "开源协议：GNU Affero General Public License v3.0（AGPL-3.0），详见仓库 LICENSE 文件。\n"
+                "第三方组件：PySide6 (LGPLv3)、FFmpeg、openpyxl 等，详见 THIRD_PARTY_NOTICES.md。\n"
+                "本软件不联网上传任何业务数据；数据保存在你选择的共享盘/数据目录里（JSON 文件 + 成片文件）。\n"
+                "威胁模型：管理员密码是共享盘内轻量级保护，不能防止能直接改数据目录文件的人。\n"
+                f"源码仓库：{PROJECT_URL}"
+            )
+        about = QLabel(about_txt)
         about.setWordWrap(True)
         about.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         l3.addWidget(about)
@@ -10320,7 +10370,6 @@ class SettingsTab(QWidget):
         Toast.info(self, "已保存", "本机设置已保存。")
         if lang != i18n.get_language():
             self.mw.apply_language(lang, save=False)
-            return
         self.mw.on_config_saved()
 
     # ---------------- 清除缓存（历史成片清理）
@@ -12689,6 +12738,14 @@ class MainWindow(QMainWindow):
             idx = self.tabs.currentIndex()
         except Exception:
             idx = 0
+        inner_idx = None
+        try:
+            w0 = self.tabs.currentWidget()
+            it0 = getattr(w0, "inner_tabs", None)
+            if it0 is not None:
+                inner_idx = it0.currentIndex()
+        except Exception:
+            inner_idx = None
         try:
             self._update_header()
         except Exception:
@@ -12702,6 +12759,14 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(idx)
         except Exception:
             pass
+        if inner_idx is not None:
+            try:
+                w1 = self.tabs.currentWidget()
+                it1 = getattr(w1, "inner_tabs", None)
+                if it1 is not None and 0 <= inner_idx < it1.count():
+                    it1.setCurrentIndex(inner_idx)
+            except Exception:
+                pass
         try:
             qt_i18n.translate_tree(self)
         except Exception:
@@ -12879,6 +12944,10 @@ class MainWindow(QMainWindow):
         self._start_notify()
         self._start_return_notify()
         self._start_clean()
+        try:
+            qt_i18n.translate_tree(self)
+        except Exception:
+            pass
 
     def on_config_saved(self):
         self.cfg = appcfg.load_config()

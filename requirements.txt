@@ -1,0 +1,16 @@
+# 运行必需（核心功能 + Excel 导出）
+PySide6>=6.5
+openpyxl>=3.1
+
+# 可选：内容检测（二维码 / 手机号 / 车牌；界面默认关闭，需要时再安装）
+# opencv-python>=4.8
+# numpy>=1.24
+# zxing-cpp>=2.2
+# rapidocr-onnxruntime>=1.3
+# onnxruntime>=1.16
+
+# 可选：Windows 快捷方式（.lnk）解析 / 创建与桌面集成
+# pywin32>=306
+
+# 仅自行打包 Windows 发行版时需要
+# pyinstaller>=6.0

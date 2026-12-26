@@ -10,6 +10,7 @@ import i18n
 
 _ORIG = {}
 _HOOKS_INSTALLED = False
+_SHOW_FILTER = None
 
 
 def _raw_dict(obj):
@@ -153,7 +154,7 @@ def install_qt_hooks(app=None):
     try:
         from PySide6.QtWidgets import (
             QLabel, QAbstractButton, QGroupBox, QLineEdit, QTextEdit, QPlainTextEdit,
-            QWidget, QTabWidget, QTabBar, QMessageBox,
+            QWidget, QTabWidget, QTabBar, QMessageBox, QStatusBar, QSpinBox, QDoubleSpinBox,
         )
         _patch(QLabel, "setText")
         _patch(QAbstractButton, "setText")
@@ -172,6 +173,9 @@ def install_qt_hooks(app=None):
         _patch(QMessageBox, "setWindowTitle")
         _patch(QMessageBox, "setInformativeText")
         _patch(QMessageBox, "addButton")
+        _patch(QStatusBar, "showMessage")
+        _patch(QSpinBox, "setSpecialValueText")
+        _patch(QDoubleSpinBox, "setSpecialValueText")
         _patch_headers()
         _patch_messagebox_static()
         _patch_dialogs()
@@ -179,7 +183,9 @@ def install_qt_hooks(app=None):
         pass
     if app is not None:
         try:
-            app.installEventFilter(_ShowFilter())
+            global _SHOW_FILTER
+            _SHOW_FILTER = _ShowFilter()
+            app.installEventFilter(_SHOW_FILTER)
         except Exception:
             pass
 
@@ -263,6 +269,16 @@ def translate_tree(root):
                     cur = w.tabText(i)
                     key = "tab_%d" % i
                     raw = _raw_of(w, key, cur)
+                    # 标签被整体重建/替换后，旧索引的原文缓存会失效：以当前显示文本重新登记
+                    if raw != cur:
+                        try:
+                            if i18n.tr(raw) != cur:
+                                d = _raw_dict(w)
+                                if d is not None:
+                                    d[key] = cur
+                                raw = cur
+                        except Exception:
+                            raw = cur
                     new = i18n.tr(raw)
                     if new != cur:
                         _orig_call("QTabBar", "setTabText", w, i, new)

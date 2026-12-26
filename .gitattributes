@@ -1,0 +1,19 @@
+# 统一换行：文本文件 LF，Windows 批处理 CRLF，二进制文件不做转换
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.spec text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.xlsx binary
+*.zip binary
+*.exe binary

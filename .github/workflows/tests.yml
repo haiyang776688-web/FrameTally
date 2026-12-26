@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PySide6 openpyxl
+      - name: Compile
+        run: python -m py_compile app/main.py app/main_window.py app/i18n.py app/qt_i18n.py app/report.py app/store.py
+      - name: Core tests
+        run: |
+          python tools/test_rules.py
+          python tools/smoke_core.py
+          python tools/test_i18n.py

@@ -254,9 +254,9 @@ def main():
         qt_i18n.install_qt_hooks(app)
     except Exception:
         pass
-    app.setApplicationName("剪辑团队交付系统（开源版）")
-    app.setApplicationDisplayName("剪辑团队交付系统（开源版）")
-    app.setOrganizationName("剪辑团队交付系统（开源版）")
+    app.setApplicationName("FrameTally")
+    app.setApplicationDisplayName("FrameTally")
+    app.setOrganizationName("FrameTally")
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
     app.setStyleSheet(build_qss())

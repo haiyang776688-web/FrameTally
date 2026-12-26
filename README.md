@@ -1,17 +1,36 @@
-# 剪辑团队交付系统（开源版）
+# FrameTally · 剪辑团队交付系统（开源版）
 
 [简体中文](README.md) | [English](README.en.md)
 
+> 仓库：<https://github.com/haiyang776688-web/FrameTally> · 下载：[Releases](https://github.com/haiyang776688-web/FrameTally/releases/latest)
+
+**FrameTally** 是本项目的英文名称（仓库名 `FrameTally`），中文名为 **剪辑团队交付系统（开源版）**。
 一个用 **Python + PySide6** 写的剪辑团队交付/计条/统计小系统：单机或局域网共享盘即可跑，不需要服务器和数据库。
 它把「任务领取 → 剪辑交付 → 号主确认 → 条数统计 → 导出 Excel」串成一条线，适合小剪辑团队管理成片交付与计条。
 
 - 许可协议：**AGPL-3.0**（见 `LICENSE`）
-- 版本：`1.9.0`（独立开源实现：独立管理员、可配置档位与计条规则；统计按身份隔离数据范围；支持角色称谓统一替换与中英文界面切换）
-- 平台：Windows 10/11（依赖 FFmpeg 读取视频时长、生成缩略图；界面使用 Qt）
+- 版本：`1.9.1`（独立开源实现：独立管理员、可配置档位与计条规则；统计按身份隔离数据范围；支持角色称谓统一替换与中英文界面切换）
+- 平台：Windows 10/11 64 位（依赖 FFmpeg 读取视频时长、生成缩略图；界面使用 Qt）
 - 界面语言：简体中文 / English（可随时切换，见「中英文界面切换」）
 - No Claude：本项目不使用 Anthropic Claude 生成或协助产出代码/文档（详见根目录 `NOTICE`）
 
-> 说明：本仓库是独立开源仓库，不包含任何单位内部账号、内网路径、企业微信半自动发送、共享盘热更新或任何真实客户名单；代码中的示例名称均为占位符。
+> 说明：本仓库是独立开源仓库，不包含任何单位内部账号、内网路径、第三方协作推送、共享盘热更新或任何真实客户名单；代码与截图中的示例名称均为占位符。
+
+---
+
+## 界面截图（实际界面 · 示例数据）
+
+以下截图由 `tools/make_screenshots.py` 用离屏渲染实际程序界面生成，数据均为占位示例（`张三 / 李四 / 示例客户群A` 等）。
+
+| 任务大厅（中文） | 条数统计（中文） |
+| --- | --- |
+| ![任务大厅（中文）](docs/screenshots/01-task-hall-zh.png) | ![条数统计（中文）](docs/screenshots/02-stats-zh.png) |
+| **任务大厅（English）** | **Statistics（English）** |
+| ![任务大厅（English）](docs/screenshots/03-task-hall-en.png) | ![Statistics（English）](docs/screenshots/09-stats-en.png) |
+| **设置（中文）** | **管理中心 · 维护与关于（中文）** |
+| ![设置（中文）](docs/screenshots/04-settings-zh.png) | ![管理中心 · 维护与关于（中文）](docs/screenshots/07-admin-maintenance-zh.png) |
+
+更多截图见 [`docs/screenshots/`](docs/screenshots/)：管理中心账号管理 / 全局设置、登录对话框、首次使用向导等。
 
 ---
 
@@ -100,12 +119,24 @@
   - 全局设置：角色称谓、条数精度（1 / 0.5 / 0.25 / 0.1）、统计归月口径、套餐月换算天数、本地目录模板、自动备份策略、内容检测开关与参数。
   - 角色称谓统一：修改号主 / 剪辑师 / 管理员的显示称谓后，界面标签、按钮、提示、统计表头与导出的 Excel 全部按新称谓显示。
   - 维护与关于：打开数据目录、立即备份、查看操作日志、界面语言、第三方许可说明。
-- **中英文界面切换**：设置页（管理员在「管理中心 → 维护与关于」）可选择简体中文或 English，本机保存、即时生效；主界面、任务大厅 / 交付 / 待确认 / 统计 / 设置页、登录与首次设置向导、常见弹窗及 Excel 导出的标题与表头已提供英文文案（未收录的长帮助文本在英文模式下保留中文）。
+- **中英文界面切换**：设置页（管理员在「管理中心 → 维护与关于」）可选择简体中文或 English，本机保存、即时生效；英文界面品牌名为 **FrameTally**，覆盖主界面、任务大厅 / 交付 / 待确认 / 统计 / 设置页、管理中心、登录与首次设置向导、常见弹窗及 Excel 导出（未收录的长帮助文案及客户群名、档位名等自定义数据保留原文）。
 - **其他**：本地目录模板、自动备份（zip）、软删除回收站、可选内容检测（二维码 / 手机号 / 车牌，默认关闭）。
 
 ---
 
-## 快速开始
+## 下载 Windows 安装包（免装 Python）
+
+到 [Releases](https://github.com/haiyang776688-web/FrameTally/releases/latest) 下载 `FrameTally-v1.9.1-win64.zip`：
+
+1. 解压到任意目录，双击 `FrameTally.exe`；
+2. 首次启动按向导选择「数据根目录」（局域网共享盘根目录或本机文件夹）并创建管理员；
+3. **FFmpeg**：安装包因许可原因不内置 FFmpeg。请把 `ffmpeg.exe` 放到程序目录下的 `bin\ffmpeg.exe`、`FrameTally.exe` 同级目录，或加入系统 `PATH`（用于读取视频时长、生成首帧缩略图；仅浏览/管理账号可暂不配置）。
+
+压缩包内同时附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、中英文 README 与界面截图。
+
+---
+
+## 快速开始（源码运行）
 
 ### 1. 准备环境
 
@@ -114,8 +145,10 @@
 - 依赖：
 
 ```bat
-pip install PySide6 openpyxl
+pip install -r requirements.txt
 ```
+
+（等价于 `pip install PySide6 openpyxl`；可选依赖见 `requirements.txt` 注释与下文。）
 
 - **FFmpeg**：把 `ffmpeg.exe` 放到以下任一位置（程序会按顺序查找）：
   1. 程序所在目录下的 `bin\ffmpeg.exe`（源码运行时为仓库根目录的 `bin\ffmpeg.exe`）
@@ -134,7 +167,7 @@ pip install PySide6 openpyxl
 python app\main.py
 ```
 
-- 打包版本：`python -m PyInstaller "剪辑团队交付系统_开源版.spec"`，产物在 `dist\剪辑团队交付系统_开源版\`（记得把 `ffmpeg.exe` 放到 `bin\` 或 exe 同目录）。
+- 打包版本：`python -m PyInstaller FrameTally.spec`，产物在 `dist\FrameTally\`（入口 `FrameTally.exe`；`FrameTally.spec` 会一并收集已安装的内容检测依赖，记得把 `ffmpeg.exe` 放到 `bin\` 或 exe 同目录）。
 
 ### 3. 首次使用向导
 
@@ -230,37 +263,48 @@ python tools\reset_admin.py <数据根目录> <管理员名称> <新密码>
 | `library.py` / `naming.py` / `media.py` / `thumbs.py` / `detect.py` | 任务扫描、命名解析、视频探测、缩略图、可选检测 |
 | `config.py` | 本机配置（含界面语言 `language`） |
 | `i18n.py` / `qt_i18n.py` | 中英文文案词典、角色称谓替换与 Qt 界面自动翻译挂钩 |
+| `FrameTally.spec` / `requirements.txt` / `tools/make_screenshots.py` | PyInstaller 打包配置、依赖清单、界面截图生成脚本 |
 
 常用命令：
 
 ```bat
-python tools\test_rules.py     :: 规则引擎与旧公式全时长对拍
-python tools\smoke_core.py     :: 核心链路冒烟（管理员/设置/档位/交付/统计/备份，不需要 ffmpeg）
-python tools\test_i18n.py      :: 中英文切换、角色称谓替换与 Excel 导出翻译测试
-python app\main.py --selftest  :: 打包后自检（依赖与 ffmpeg 检查，结果写 data\selftest.log）
+python tools\test_rules.py         :: 规则引擎与旧公式全时长对拍
+python tools\smoke_core.py         :: 核心链路冒烟（管理员/设置/档位/交付/统计/备份，不需要 ffmpeg）
+python tools\test_i18n.py          :: 中英文词典/称谓替换/统计动态文案与 Excel 导出翻译测试
+python tools\make_screenshots.py   :: 离屏渲染实际界面并生成 docs\screenshots\*.png（示例数据）
+python app\main.py --selftest      :: 打包后自检（依赖与 ffmpeg 检查，结果写 data\selftest.log）
 ```
+
+GitHub Actions（`.github/workflows/tests.yml`）会在 Windows 上自动运行编译检查与上述核心测试（不含截图与 ffmpeg 自检）。
 
 ---
 
 ## 贡献
 
-欢迎提 Issue 和 Pull Request：
+欢迎提 Issue 和 Pull Request（仓库：<https://github.com/haiyang776688-web/FrameTally>）：
 
 1. Fork 并创建特性分支；
-2. 改动后至少跑一遍 `tools\test_rules.py` 与 `tools\smoke_core.py`；
+2. 改动后至少跑一遍 `tools\test_rules.py`、`tools\smoke_core.py` 与 `tools\test_i18n.py`；
 3. 提交前请确认没有把个人数据、公司内部路径、账号密码、真实客户群名等敏感信息写进代码或截图；
 4. 提交的代码默认按 AGPL-3.0 授权；
-5. 本项目为 No Claude 项目，提交贡献即表示未使用 Claude 生成或协助生成相关内容。
+5. 本项目为 No Claude 项目，提交贡献即表示未使用 Claude 生成或协助生成相关内容（见 `NOTICE`）。
 
 ---
 
 ## No Claude
 
-本项目为 **No Claude** 项目：本仓库的源代码、文档、提交记录、Issue 与 Pull Request 均不使用 Anthropic Claude 生成或协助生成；贡献者请勿使用 Claude 为本仓库产出代码、文档、Issue 或 Pull Request。详见根目录 `NOTICE`。
+本项目为 **No Claude** 项目：源代码、文档、提交记录、Issue 与 Pull Request 均不使用 Anthropic Claude 生成或协助生成；贡献者请勿使用 Claude 为本仓库产出内容。详见根目录 [`NOTICE`](NOTICE)。
 
 ---
 
 ## 更新记录
+
+### 1.9.1
+- **品牌统一为 FrameTally**：仓库名、Windows 可执行文件名（`FrameTally.exe`）、英文界面标题/托盘/登录窗口/关于页统一显示 FrameTally 并附源码仓库链接；中文名保留“剪辑团队交付系统（开源版）”。
+- **修复界面语言切换**：设置页切换语言保存后同样应用共享盘/热键等本机设置（此前会跳过）；管理中心切换语言后保留当前内页；修复标签栏/动态创建按钮/表格状态在切换或重建后残留旧语言的问题。
+- **英文文案补全与词典清理**：移除 14 个重复词条与失效词条；补齐设置页短词、任务大厅状态与操作按钮、统计页标题/表头/动态提示、登录/首次设置/关于等文案；表格状态与导出同样遵循自定义角色称谓。
+- **发布资产**：提供 Windows 打包版 `FrameTally-v1.9.1-win64.zip`（含文档与许可）、真实界面截图（`docs/screenshots/`，中英文共 10 张）与截图生成脚本 `tools/make_screenshots.py`。
+- **工程整理**：新增 `requirements.txt`、`.gitattributes`、`FrameTally.spec`（原 spec 更名）与 GitHub Actions 测试工作流；移除根目录重复的 `logo.png`。
 
 ### 1.9.0
 - 脱敏整理：清理代码注释、示例与测试数据中的真实风格客户群名与内部字样，统一改为中性占位示例。
