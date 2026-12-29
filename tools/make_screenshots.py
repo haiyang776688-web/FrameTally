@@ -235,7 +235,7 @@ def main():
 
     # 1) 中文 · 剪辑师：任务大厅 / 设置
     win = open_window("editor", "李四", "zh")
-    hall = win.tabs.widget(0)
+    hall = win._find_tab("任务大厅")
     wait_until(lambda: hall.table.rowCount() > 0)
     pump(8, 0.05)
     shot(win, "01-task-hall-zh.png")
@@ -257,7 +257,7 @@ def main():
     win = open_window("owner", "张三", "zh")
     win.tabs.setCurrentIndex(3)
     pump(8)
-    stats = win.tabs.widget(3)
+    stats = win._find_tab("统计")
     try:
         stats.refresh()
     except Exception:
@@ -265,6 +265,18 @@ def main():
     wait_until(lambda: stats.t1.rowCount() > 1, timeout=12)
     pump(10, 0.05)
     shot(win, "02-stats-zh.png")
+    # 2b) 中文 · 号主：待确认（新单自动确认 / 人工调条 / 中断检测）
+    win.tabs.setCurrentIndex(2)
+    pump(8)
+    confirm = win._find_tab("待确认")
+    try:
+        confirm.refresh(auto=True)
+    except Exception:
+        pass
+    wait_until(lambda: bool(confirm.orders_all)
+               and (confirm.worker is None or not confirm.worker.isRunning()), timeout=12)
+    pump(10, 0.05)
+    shot(win, "11-pending-review-zh.png")
     close_window(win)
 
     # 3) 中文 · 管理员：管理中心（账号管理 / 全局设置 / 维护与关于）
@@ -283,7 +295,7 @@ def main():
 
     # 4) English · Editor: Task Hall
     win = open_window("editor", "李四", "en")
-    hall = win.tabs.widget(0)
+    hall = win._find_tab("任务大厅")
     wait_until(lambda: hall.table.rowCount() > 0)
     pump(8, 0.05)
     shot(win, "03-task-hall-en.png")
@@ -293,7 +305,7 @@ def main():
     win = open_window("owner", "张三", "en")
     win.tabs.setCurrentIndex(3)
     pump(8)
-    stats = win.tabs.widget(3)
+    stats = win._find_tab("统计")
     try:
         stats.refresh()
     except Exception:

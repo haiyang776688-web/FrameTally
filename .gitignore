@@ -21,3 +21,6 @@ bin/
 selftest.log
 .DS_Store
 Thumbs.db
+
+# 测试沙盘（tools/seed_sandbox.py 生成）
+sandbox/

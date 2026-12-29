@@ -124,19 +124,72 @@ def probe_duration(path) -> float:
     return _ffmpeg_duration(path)
 
 
-def extract_frames(video_path, out_dir, fps: float = 1.0, width: int = 960) -> int:
-    """按 fps 抽帧成 jpg，返回帧数。帧序号 1..N 对应约 (i-1)/fps 秒。"""
+class ExtractCancelled(Exception):
+    """抽帧被用户中断。"""
+
+
+def extract_frames(video_path, out_dir, fps: float = 1.0, width: int = 960, cancel_event=None,
+                   max_frames=None, max_sec=None) -> int:
+    """按 fps 抽帧成 jpg，返回帧数。帧序号 1..N 对应约 (i-1)/fps 秒。
+
+    cancel_event 传入 threading.Event 时可中断：轮询 ffmpeg 子进程，事件置位立即结束它并抛 ExtractCancelled。
+    max_sec / max_frames：只抽前 max_sec 秒、最多 max_frames 帧（限制长视频检测耗时）。
+    """
+    import time as _time
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = find_tool("ffmpeg")
     pattern = str(out_dir / "f_%06d.jpg")
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+    ]
+    try:
+        if max_sec is not None and float(max_sec) > 0:
+            cmd += ["-t", str(float(max_sec))]
+    except Exception:
+        pass
+    cmd += [
         "-i", str(video_path),
         "-vf", f"fps={fps},scale='min({width},iw)':-2",
-        "-q:v", "3", pattern,
+        "-q:v", "3",
     ]
-    subprocess.run(cmd, capture_output=True, timeout=3600, creationflags=_NO_WINDOW)
+    try:
+        if max_frames is not None and int(max_frames) > 0:
+            cmd += ["-frames:v", str(int(max_frames))]
+    except Exception:
+        pass
+    cmd.append(pattern)
+    if cancel_event is None:
+        subprocess.run(cmd, capture_output=True, timeout=3600, creationflags=_NO_WINDOW)
+        return len(list(out_dir.glob("f_*.jpg")))
+    if cancel_event.is_set():
+        raise ExtractCancelled()
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=_NO_WINDOW)
+    try:
+        while True:
+            try:
+                proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_event.is_set():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    raise ExtractCancelled()
+        if cancel_event.is_set():
+            raise ExtractCancelled()
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
     return len(list(out_dir.glob("f_*.jpg")))
 
 

@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """通用界面组件：后台线程、拖拽区、可拖出文件的列表。"""
+import atexit
 import os
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QThread, Qt, QUrl, Signal, QSize
+from PySide6.QtCore import QMimeData, QThread, Qt, QUrl, Signal, QSize, Slot
 from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog, QFrame, QLabel,
@@ -11,6 +13,31 @@ from PySide6.QtWidgets import (
 )
 
 from media import VIDEO_EXTS
+
+# 正在运行的后台线程保活表：QThread 在线程真正结束前绝不能被 Python 回收。
+# 背景（闪退根因）：调用方常在 ok 回调里把 worker 引用置 None（如 self._orders_worker = None），
+# 若此时线程还在 run() 收尾，Python 立即析构 QThread C++ 对象，Qt 会直接 abort（0xc0000409）
+# 或访问已释放内存（0xc0000005），表现为"用着突然闪退"。这里统一保活到 finished 之后。
+_ALIVE_THREADS = {}
+_ALIVE_LOCK = threading.Lock()
+
+
+def _alive_wait_on_exit():
+    """进程退出前给仍在跑的后台线程一点收尾时间，避免解释器析构运行中的 QThread 导致崩溃。"""
+    try:
+        with _ALIVE_LOCK:
+            ths = list(_ALIVE_THREADS.values())
+    except Exception:
+        ths = []
+    for w in ths:
+        try:
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                w.wait(1500)
+        except Exception:
+            pass
+
+
+atexit.register(_alive_wait_on_exit)
 
 
 class NoWheelComboBox(QComboBox):
@@ -61,7 +88,7 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
 
 class FnWorker(QThread):
-    """在后台线程执行 fn(progress, msg)。"""
+    """在后台线程执行 fn(progress, msg)。线程对象保活到真正结束后才允许回收。"""
     ok = Signal(object)
     fail = Signal(str)
     progress = Signal(object)
@@ -70,6 +97,33 @@ class FnWorker(QThread):
     def __init__(self, fn, parent=None):
         super().__init__(parent)
         self.fn = fn
+
+    def start(self, *args, **kwargs):
+        key = id(self)
+        try:
+            with _ALIVE_LOCK:
+                _ALIVE_THREADS[key] = self
+            self.finished.connect(self._release_alive)
+        except Exception:
+            pass
+        try:
+            super().start(*args, **kwargs)
+        except Exception:
+            try:
+                with _ALIVE_LOCK:
+                    _ALIVE_THREADS.pop(key, None)
+            except Exception:
+                pass
+            raise
+
+    @Slot()
+    def _release_alive(self):
+        # 由 finished 信号排队到主线程执行：此时线程已结束，即使调用方早已丢掉引用也能安全析构
+        try:
+            with _ALIVE_LOCK:
+                _ALIVE_THREADS.pop(id(self), None)
+        except Exception:
+            pass
 
     def run(self):
         try:

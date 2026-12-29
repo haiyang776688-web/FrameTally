@@ -946,6 +946,60 @@ class SharedStore:
     def groups_path(self) -> Path:
         return self.sys_dir / "groups.json"
 
+    # ---------- 启动迁移标记（本机 data/migrations.json，按共享盘根目录区分）
+
+    def _migrations_marker_path(self) -> Path:
+        try:
+            import config as _cfg
+            d = Path(_cfg.data_dir())
+        except Exception:
+            import tempfile
+            d = Path(tempfile.gettempdir()) / "frametally_migrations"
+        return d / "migrations.json"
+
+    def _mig_root_key(self) -> str:
+        try:
+            return str(Path(self.root).resolve())
+        except Exception:
+            return str(self.root)
+
+    def _migrations_data(self) -> dict:
+        try:
+            p = self._migrations_marker_path()
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def migration_done(self, name: str) -> bool:
+        """本机是否已对当前共享盘执行过某项一次性启动迁移（执行成功一次后不再重复全量读单）。"""
+        try:
+            done = self._migrations_data().get("done")
+            ent = done.get(self._mig_root_key()) if isinstance(done, dict) else None
+            return bool(isinstance(ent, dict) and ent.get(name))
+        except Exception:
+            return False
+
+    def mark_migration_done(self, name: str):
+        try:
+            p = self._migrations_marker_path()
+            data = self._migrations_data()
+            done = data.get("done") if isinstance(data.get("done"), dict) else {}
+            rk = self._mig_root_key()
+            ent = done.get(rk) if isinstance(done.get(rk), dict) else {}
+            ent[name] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            done[rk] = ent
+            data["done"] = done
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp), str(p))
+        except Exception:
+            pass
+
     def load_groups(self, fresh: bool = False) -> dict:
         if not fresh:
             hit = self._cache_get("_groups_cache")
@@ -1982,13 +2036,27 @@ class SharedStore:
         vfiles = sorted(d.glob("v[0-9][0-9][0-9].json"))
         if not vfiles:
             return None
+        # v2.0：列表加载只读最新版 v*.json；旧版本只放占位（version + _lazy），
+        # 切旧版查看/复制时再由 load_version_record() 按需读该版本文件，省掉逐版读盘。
+        latest_rec = _read_json(vfiles[-1], None)
         versions = []
-        for f in vfiles:
-            v = _read_json(f, None)
-            if isinstance(v, dict):
-                versions.append(v)
-        if not versions:
-            return None
+        if isinstance(latest_rec, dict):
+            for f in vfiles[:-1]:
+                try:
+                    _vn = int((f.stem or "")[1:])
+                except Exception:
+                    _vn = 0
+                if _vn > 0:
+                    versions.append({"version": _vn, "_lazy": True})
+            versions.append(latest_rec)
+        else:
+            # 最新版文件损坏/读不到：回退到旧行为逐个版本读，尽量兼容异常数据
+            for f in vfiles:
+                v = _read_json(f, None)
+                if isinstance(v, dict):
+                    versions.append(v)
+            if not versions:
+                return None
         cur = versions[-1]
         events = _read_jsonl(d / "events.jsonl")
         st = {
@@ -2023,7 +2091,12 @@ class SharedStore:
             "versions": versions,
             "events": events,
             "review": None,
+            "countAdjust": 0.0,     # 人工调条累计（事件 count_adjust 的 delta 之和；含 +1 / -1 纠错）
+            "adjustList": [],       # 人工调条明细（含判定不加条 delta=0 的记录）
+            "reviseCount": max(0, len(versions) - 1),  # 修改次数：按版本 V2/V3/V4…（不含首次提交 V1）
         }
+        _adj_total = 0.0
+        _adj_list = []
         for ev in events:
             t = ev.get("type")
             if t in ("submit", "revise"):
@@ -2093,9 +2166,45 @@ class SharedStore:
                 rels = [str(x).replace("\\", "/") for x in (ev.get("images") or []) if str(x).strip()]
                 st["feedbackRel"] = rels
                 st["feedbackImages"] = [str(d / Path(r)) for r in rels]
+            elif t == "count_adjust":
+                try:
+                    _dl = float(ev.get("delta") or 0.0)
+                except Exception:
+                    _dl = 0.0
+                _dl = round(_dl * 2) / 2.0
+                _adj_total += _dl
+                _adj_list.append({
+                    "ts": ev.get("ts") or "",
+                    "by": ev.get("by") or "",
+                    "delta": _dl,
+                    "fault": ev.get("fault") or "",
+                    "reason": ev.get("reason") or "",
+                    "kind": ev.get("kind") or "rule",
+                    "rev": int(ev.get("rev") or 0),
+                    "declined": bool(ev.get("declined")) or _dl == 0,
+                    "v": ev.get("v") or st.get("version") or 1,
+                })
+        st["adjustList"] = _adj_list
+        if _adj_total:
+            st["countAdjust"] = norm_count(_adj_total)
+            st["count"] = norm_count(float(st.get("count") or 0) + _adj_total)
+            if st["status"] == "locked" and st.get("lockedCount") is not None:
+                st["lockedCount"] = norm_count(float(st.get("lockedCount") or 0) + _adj_total)
         st["filePath"] = str(self.root / st["storedRel"]) if st["storedRel"] else ""
         st["review"] = self.load_review(order_id, st["version"])
         return st
+
+    def load_version_record(self, order_id: str, version: int):
+        """按需读取某个版本的 vXXX.json（列表加载时旧版本只放占位，切旧版查看/复制时才读盘）。"""
+        try:
+            v = int(version or 0)
+            if v <= 0:
+                return None
+            p = self.order_dir(order_id) / f"v{v:03d}.json"
+            rec = _read_json(p, None)
+            return rec if isinstance(rec, dict) else None
+        except Exception:
+            return None
 
     def all_orders(self):
         out = []
@@ -2180,7 +2289,8 @@ class SharedStore:
             json.dump(vrec, f, ensure_ascii=False, indent=2)
         _append_event(odir, {"ts": vrec["createdAt"], "type": "submit", "v": 1, "by": editor,
                              "tier": tier, "count": count, "storedRel": rel})
-        if source == "owner_self":
+        if source == "owner_self" and (owner or "") == (editor or ""):
+            # 号主自剪给自己：直接锁定；交付给其他号主的单不自动确认，进入对方「待确认」由其确认
             _append_event(odir, {"ts": now_iso(), "type": "confirm", "v": 1, "by": owner,
                                  "auto": True, "since": "owner_self"})
         return self.load_order(oid)
@@ -2214,7 +2324,8 @@ class SharedStore:
         _append_event(odir, {"ts": vrec["createdAt"], "type": "revise", "v": v,
                              "by": editor or cur["editor"], "tier": tier, "count": count,
                              "storedRel": rel, "note": note})
-        if cur["source"] == "owner_self":
+        if cur["source"] == "owner_self" and (cur.get("owner") or "") == ((editor or cur.get("editor")) or ""):
+            # 自剪给自己的单返修后仍直接锁定；交付给其他号主的自剪单返修后回到对方「待确认」
             _append_event(odir, {"ts": now_iso(), "type": "confirm", "v": v, "by": cur["owner"],
                                  "auto": True, "since": "owner_self"})
         return self.load_order(order_id)
@@ -2312,6 +2423,56 @@ class SharedStore:
             pass
         return out
 
+    def adjust_order_count(self, order_id: str, by: str, delta, *, fault: str = "",
+                           reason: str = "", kind: str = "rule", rev=None):
+        """人工调条（±0.5 步进）：追加 count_adjust 事件（含 delta=0 的『判定不加条』记录）。
+
+        - 修改次数达 3/4/5… 时由号主/管理员人工判定是否按规则 +1/+2/+3…（kind="rule"）；
+        - 纠错可用负值（kind="correct"）；
+        - 事件写入 events.jsonl，各客户端经 OrderFeed 目录 mtime 增量同步；统计/台账按调整后条数重算。
+        """
+        cur = self.load_order(order_id)
+        if not cur:
+            raise FileNotFoundError(order_id)
+        try:
+            d = round(float(delta) * 2.0) / 2.0
+        except Exception:
+            raise ValueError("调整条数无效")
+        if abs(d) > 50:
+            raise ValueError("一次最多调整 50 条")
+        if d != 0 and abs(d) < 0.5:
+            raise ValueError("调整步进为 0.5 条")
+        ts = now_iso()
+        rv = int(cur.get("reviseCount") or 0) if rev is None else int(rev)
+        ev = {"ts": ts, "type": "count_adjust", "v": int(cur.get("version") or 1),
+              "by": by or "", "delta": d, "fault": (fault or "").strip(),
+              "reason": (reason or "").strip(), "kind": (kind or "rule"), "rev": rv}
+        if d == 0:
+            ev["declined"] = True
+        _append_event(self.order_dir(order_id), ev)
+        out = dict(cur)
+        try:
+            out["events"] = list(cur.get("events") or []) + [ev]
+        except Exception:
+            out["events"] = [ev]
+        if d != 0:
+            out["countAdjust"] = norm_count(float(cur.get("countAdjust") or 0) + d)
+            out["count"] = norm_count(float(cur.get("count") or 0) + d)
+            if out.get("status") == "locked" and out.get("lockedCount") is not None:
+                out["lockedCount"] = norm_count(float(out.get("lockedCount") or 0) + d)
+        al = list(cur.get("adjustList") or [])
+        al.append({"ts": ts, "by": by or "", "delta": d, "fault": ev["fault"],
+                   "reason": ev["reason"], "kind": ev["kind"], "rev": rv,
+                   "declined": d == 0, "v": ev["v"]})
+        out["adjustList"] = al
+        try:
+            self.log_op("count_adjust", by or "系统",
+                        {"orderId": order_id, "delta": d, "fault": ev["fault"],
+                         "reason": ev["reason"][:120], "kind": ev["kind"], "rev": rv})
+        except Exception:
+            pass
+        return out
+
     def return_order(self, order_id: str, by: str, reason: str = "", *,
                      notes=None, images=None, kind: str = ""):
         """退回修改 / 已锁定单发起返修（都转为 returned，剪辑师端可看到反馈后重交）。
@@ -2392,7 +2553,7 @@ class SharedStore:
 # P0：订单增量缓存（轻量轮询）
 # ======================================================================
 
-ORDER_FEED_RECONCILE_SEC = 180.0  # 全量对账兜底间隔（秒）：只防异常/旧版本漏变更，正常靠目录 mtime 增量
+ORDER_FEED_RECONCILE_SEC = 1800.0  # 全量对账兜底间隔（秒）：只防异常/旧版本漏变更，正常靠目录 mtime 增量
 
 
 class OrderFeed:
@@ -2402,7 +2563,7 @@ class OrderFeed:
     - 所有订单状态变更（提交 / 返修 / 改档 / 改客群 / 确认 / 退回 / 删除）都会改订单目录内容，
       `_append_event` 还会把订单目录 mtime 显式更新到当前时间（旧版客户端也有锁文件创建/删除改目录时间）；
       因此看到目录 mtime 变了才调 `store.load_order()` 重读该单，其余订单直接复用内存缓存；
-    - 每 `reconcile_sec` 秒（默认 180s，带 ±15% 抖动避免多客户端同时全量）做一次全量对账，
+    - 每 `reconcile_sec` 秒（默认 1800s，带 ±15% 抖动避免多客户端同时全量）做一次全量对账，
       兜底极端情况（旧版/异常 NAS 未更新目录时间、mtime 精度不足等）；
     - 网络/共享盘短暂不可读时保留上次缓存返回，不清空基线（避免离线误报或漏报）。
 
@@ -2451,6 +2612,21 @@ class OrderFeed:
     def _sorted_orders(self):
         return [self._orders[k] for k in sorted(self._orders)]
 
+    @staticmethod
+    def _carry_runtime(old, new):
+        """重载同一单时保留运行时字段（缩略图缓存键）：成片路径/版本没变就不用重新 stat 共享盘文件。"""
+        try:
+            if not isinstance(old, dict) or not isinstance(new, dict):
+                return new
+            if (old.get("filePath") == new.get("filePath")
+                    and old.get("version") == new.get("version")):
+                for k in ("_thumb_key", "_thumb_key_path"):
+                    if k in old:
+                        new[k] = old[k]
+        except Exception:
+            pass
+        return new
+
     def refresh(self, full: bool = False, reconcile: bool = True) -> list:
         with self._lock:
             dirs = self._scan_dirs()
@@ -2466,6 +2642,7 @@ class OrderFeed:
                 for name, mt in dirs.items():
                     o = self.store.load_order(name)
                     if o:
+                        o = self._carry_runtime(self._orders.get(name), o)
                         orders[name] = o
                         stamps[name] = mt
                 self._orders = orders
@@ -2484,6 +2661,7 @@ class OrderFeed:
                     continue
                 o = self.store.load_order(name)
                 if o:
+                    o = self._carry_runtime(self._orders.get(name), o)
                     self._orders[name] = o
                     self._stamps[name] = mt
             return self._sorted_orders()

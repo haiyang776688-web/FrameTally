@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from datetime import datetime
 
-from media import extract_frames
+from media import extract_frames, ExtractCancelled
 
 PHONE_RE = re.compile(r"(?<![0-9])(?:\+?86)?1[3-9][0-9][-\s]?[0-9]{4}[-\s]?[0-9]{4}(?![0-9])")
 PLATE_RE = re.compile(
@@ -22,6 +22,8 @@ PLATE_RE = re.compile(
 _OCR_ENGINE = None
 _OCR_ERROR = ""
 _OCR_TRIED = False
+MAX_FRAMES = 90            # 一次检测最多处理 90 帧（0.5 帧/秒约覆盖前 3 分钟）
+MAX_DURATION_SEC = 180.0   # 最多检查视频前 180 秒，避免长视频逐帧 OCR 拖慢电脑
 
 
 def _imread(path, cv2, np):
@@ -84,34 +86,98 @@ def _scan_text(texts):
     return found
 
 
-def detect_video(video_path, out_dir, fps: float = 1.0, width: int = 960, progress_cb=None):
-    """对单个视频做三类检测。out_dir 用于存放命中截图。"""
+def _cancelled_result(fps: float, frames: int = 0, t0=None):
+    return {
+        "status": "cancelled",
+        "checkedAt": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "fps": fps,
+        "frames": int(frames or 0),
+        "engines": {"qr": "zxingcpp", "ocr": "rapidocr"},
+        "hits": [],
+        "error": "已中断检测",
+        "elapsedSec": round(time.time() - (t0 or time.time()), 1),
+    }
+
+
+def detect_video(video_path, out_dir, fps: float = 1.0, width: int = 960, progress_cb=None,
+                 cancel_event=None, max_frames=None, max_sec=None):
+    """对单个视频做三类检测。out_dir 用于存放命中截图。
+
+    cancel_event（threading.Event）传入时可中断：抽帧子进程立即结束、OCR 逐帧检查；
+    中断返回 status='cancelled'，不修改 out_dir 里原有的审核截图（强制重检中断时保留旧结果）。
+    max_frames / max_sec：默认最多 90 帧、前 180 秒（v2.0 起限制长视频检测耗时）。
+    """
     out_dir = Path(out_dir)
-    if out_dir.exists():
-        shutil.rmtree(out_dir, ignore_errors=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
     # 抽帧放本机临时目录，不写共享盘（共享盘逐文件写入/删除很慢，也避免残留临时文件）
-    frames_dir = Path(tempfile.mkdtemp(prefix="jishu_frames_"))
+    frames_dir = Path(tempfile.mkdtemp(prefix="frametally_frames_"))
+    # 新检测的命中截图先写本机临时目录，完整跑完后再替换正式目录，保证中断不破坏旧截图
+    stage_dir = Path(tempfile.mkdtemp(prefix="frametally_review_"))
+    t0 = time.time()
     try:
-        return _detect_frames(video_path, out_dir, frames_dir, fps, width, progress_cb)
+        try:
+            res = _detect_frames(video_path, stage_dir, frames_dir, fps, width, progress_cb,
+                                 cancel_event, max_frames=max_frames, max_sec=max_sec)
+        except ExtractCancelled:
+            res = _cancelled_result(fps, 0, t0)
+        if res.get("status") != "cancelled":
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for old in list(out_dir.iterdir()):
+                    try:
+                        if old.is_dir():
+                            shutil.rmtree(old, ignore_errors=True)
+                        else:
+                            old.unlink()
+                    except Exception:
+                        pass
+                for p in stage_dir.iterdir():
+                    try:
+                        shutil.copy2(str(p), str(out_dir / p.name))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return res
     finally:
         shutil.rmtree(frames_dir, ignore_errors=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def _detect_frames(video_path, out_dir, frames_dir, fps, width, progress_cb):
+def _detect_frames(video_path, out_dir, frames_dir, fps, width, progress_cb, cancel_event=None,
+                   max_frames=None, max_sec=None):
     t0 = time.time()
-    n = extract_frames(video_path, frames_dir, fps=fps, width=width)
+    try:
+        _max_frames = int(max_frames) if max_frames is not None else MAX_FRAMES
+    except Exception:
+        _max_frames = MAX_FRAMES
+    try:
+        _max_sec = float(max_sec) if max_sec is not None else MAX_DURATION_SEC
+    except Exception:
+        _max_sec = MAX_DURATION_SEC
+    if _max_frames <= 0:
+        _max_frames = MAX_FRAMES
+    if _max_sec <= 0:
+        _max_sec = MAX_DURATION_SEC
     result = {
         "status": "done",
         "checkedAt": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "fps": fps,
-        "frames": n,
+        "frames": 0,
         "engines": {"qr": "zxingcpp", "ocr": "rapidocr"},
         "hits": [],
         "error": "",
         "elapsedSec": 0,
     }
-    if n == 0:
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result(fps, 0, t0)
+    try:
+        n = extract_frames(video_path, frames_dir, fps=fps, width=width, cancel_event=cancel_event,
+                           max_frames=_max_frames, max_sec=_max_sec)
+    except TypeError:
+        # 兼容旧签名 extract_frames(video_path, out_dir, fps, width, cancel_event)（测试替换等）
+        n = extract_frames(video_path, frames_dir, fps=fps, width=width, cancel_event=cancel_event)
+    result["frames"] = n
+    if n == 0 and not list(frames_dir.glob("f_*.jpg")):
         result["status"] = "error"
         result["error"] = "无法从视频抽帧（文件损坏或没有视频流）"
         return result
@@ -150,7 +216,19 @@ def _detect_frames(video_path, out_dir, frames_dir, fps, width, progress_cb):
         order.append(key)
 
     frame_files = sorted(frames_dir.glob("f_*.jpg"))
+    try:
+        _lim_idx = int(max(1, round(float(_max_sec) * float(fps or 1.0))))
+    except Exception:
+        _lim_idx = len(frame_files)
+    frame_files = frame_files[: min(len(frame_files), max(1, int(_max_frames)), _lim_idx)]
+    result["frames"] = len(frame_files)
     for idx, fp in enumerate(frame_files, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            result["status"] = "cancelled"
+            result["error"] = "已中断检测"
+            result["hits"] = []
+            result["elapsedSec"] = round(time.time() - t0, 1)
+            return result
         if progress_cb:
             progress_cb(idx, len(frame_files))
         img = _imread(fp, cv2, np)

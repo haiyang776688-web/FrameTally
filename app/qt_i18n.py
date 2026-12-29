@@ -45,19 +45,23 @@ def _patch(cls, name):
     key = _RAW_KEY.get(name)
 
     def wrapper(self, *args, **kwargs):
-        args = list(args)
-        for i, a in enumerate(args):
-            if isinstance(a, str):
-                t = i18n.tr(a)
-                if key:
-                    d = _raw_dict(self)
-                    if d is not None:
-                        d[key] = a
-                args[i] = t
-        for k, v in list(kwargs.items()):
-            if isinstance(v, str):
-                kwargs[k] = i18n.tr(v)
-        return orig(self, *args, **kwargs)
+        try:
+            args = list(args)
+            for i, a in enumerate(args):
+                if isinstance(a, str):
+                    t = i18n.tr(a)
+                    if key:
+                        d = _raw_dict(self)
+                        if d is not None:
+                            d[key] = a
+                    args[i] = t
+            for k, v in list(kwargs.items()):
+                if isinstance(v, str):
+                    kwargs[k] = i18n.tr(v)
+            return orig(self, *args, **kwargs)
+        except RuntimeError:
+            # 控件已被 Qt 删除（切身份/切页时可能有排队回调）：忽略，避免刷 stderr
+            return None
 
     wrapper._i18n_wrapped = True
     try:

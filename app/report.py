@@ -5,6 +5,7 @@
 表 1-B 剪辑师当日剪辑条数：按首次交片日归日；按档位折算权重合计为「折算{基准档位}条数」。
 表2 客户群累计（截至某日）：从上线起累计；同一客户群复购继续累加，本期=最新一期合同。
 """
+import json
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -43,16 +44,43 @@ def _month_date(o: dict):
 
 
 def _first_submit_date(o: dict):
-    """订单「首次交片日」：最早一版成片的提交日期（v001.createdAt），兼容事件流与 submittedAt。"""
+    """订单「首次交片日」：最早一版成片的提交日期（v001.createdAt），兼容事件流与 submittedAt。
+
+    用于表 1-B / 按人明细归日：返修重交 / 今天改档不把昨天提交的单挪到今天（只认第一次交片那天）。
+    v2.0 起 load_order 旧版本只放懒加载占位（没有 createdAt）：遇占位时直接读订单目录里
+    最早版本的 v*.json 取 createdAt（每个多版本单只多读 1 个小文件），避免把首次交片日算成最后一版。
+    """
     cands = []
+    has_lazy = False
     for v in (o.get("versions") or []):
         if isinstance(v, dict):
+            if v.get("_lazy"):
+                has_lazy = True
+                continue
             s = str(v.get("createdAt") or "").strip()
             if len(s) >= 10:
                 try:
                     cands.append(date.fromisoformat(s[:10]))
                 except Exception:
                     pass
+    if has_lazy:
+        try:
+            d = Path(str(o.get("dir") or ""))
+            if str(d) and d.is_dir():
+                for f in sorted(d.glob("v[0-9][0-9][0-9].json")):
+                    try:
+                        rec = json.loads(f.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    s = str((rec or {}).get("createdAt") or "").strip()
+                    if len(s) >= 10:
+                        try:
+                            cands.append(date.fromisoformat(s[:10]))
+                            break
+                        except Exception:
+                            continue
+        except Exception:
+            pass
     if not cands:
         for ev in (o.get("events") or []):
             if isinstance(ev, dict) and ev.get("type") == "submit":
@@ -394,6 +422,190 @@ def group_cumulative_table(orders, groups_data: dict, as_of: date):
     return headers, rows
 
 
+DETAIL_TIERS = ("高剪", "中剪", "普剪")
+_SHEET_BAD_CHARS = re.compile(r"[\[\]:*?/\\]")
+_SHEET_MAX_LEN = 31
+
+
+def _sheet_name(prefix: str, name: str, used: set) -> str:
+    """Excel 工作表名：过滤非法字符、截断 31 字、重名自动加 (2)(3)。used 存小写名。"""
+    raw = f"{prefix}-{name}" if prefix else str(name)
+    base = _SHEET_BAD_CHARS.sub("_", raw).strip().strip("'") or (prefix or "明细")
+    base = base[:_SHEET_MAX_LEN]
+    cand = base
+    i = 2
+    while cand.lower() in used:
+        suffix = f"({i})"
+        cand = base[:_SHEET_MAX_LEN - len(suffix)] + suffix
+        i += 1
+    used.add(cand.lower())
+    return cand
+
+
+def person_detail_sheets(orders, year: int, month: int, include_editors: bool = True,
+                         include_owners: bool = True, scope: str = ""):
+    """按人×档位矩阵明细（v2.0.2，对齐《工作登记表》：每人每档位一页，当月每天一行，客群为列）。
+
+    口径：
+    - 只统计 status=locked；按「首次交片日」（V1 提交日，表 1-B 同口径）归月，取 year/month 当月；
+    - 人：剪辑交付归剪辑师（source != owner_self），号主自剪归提交人（editor，即自剪的号主本人）；
+      交付给其他号主的自剪单仍归提交人；同一个人既剪辑又自剪的合并到同一套页；
+    - 档位：lockedTier 缺失回退 tier，空/未知按普剪；
+    - 每页：行 = 当月每天（无单日留空），列 = 该人该档位当月出现过的客群名（按首次交付日排序）；
+      单元格 = 该客群当天系统条数合计（lockedCount，支持 0.5 条）；最后两列：
+      实际条数 = 当天单数（1 单=1 条），折算条数 = 当天各客群条数合计（Excel 公式 =SUM(...)）；
+    - 末行合计：客群列 =SUM(整列)，实际条数 = 总单数，折算条数 = SUM(整列)。
+    返回 list[dict]，由 _write_matrix_sheet 写入工作簿。
+    """
+    buckets = {}
+    for o in orders or []:
+        if o.get("status") != "locked":
+            continue
+        fd = _first_submit_date(o)
+        if not fd or fd.year != year or fd.month != month:
+            continue
+        owner = (o.get("owner") or "").strip() or "未知"
+        if o.get("source") == "owner_self":
+            if not include_owners:
+                continue
+            # 号主自剪按提交人（editor）归页：交付给其他号主的单仍算提交人自己的
+            person = (o.get("editor") or owner).strip() or "未知"
+        else:
+            if not include_editors:
+                continue
+            person = (o.get("editor") or owner).strip() or "未知"
+        tier = str(o.get("lockedTier") or o.get("tier") or "").strip()
+        if tier not in DETAIL_TIERS:
+            tier = "普剪"
+        cnt = norm_count(o.get("lockedCount") or 0)
+        gn = (o.get("groupName") or "").strip() or "未归类"
+        b = buckets.setdefault((person, tier), {"cells": {}, "actual": {}, "conv": {}, "groups": {}})
+        iso = fd.isoformat()
+        b["cells"][(iso, gn)] = norm_count(float(b["cells"].get((iso, gn), 0)) + float(cnt))
+        b["actual"][iso] = int(b["actual"].get(iso, 0)) + 1
+        b["conv"][iso] = norm_count(float(b["conv"].get(iso, 0)) + float(cnt))
+        if gn not in b["groups"] or iso < b["groups"][gn]:
+            b["groups"][gn] = iso
+
+    used = {"剪辑师月总数", "客户群累计", "当日折算条数"}
+    person_totals = {}
+    for (person, _tier), b in buckets.items():
+        person_totals[person] = person_totals.get(person, 0.0) + sum(float(v) for v in b["conv"].values())
+    person_order = sorted(person_totals, key=lambda p: (-person_totals[p], p))
+
+    out = []
+    for person in person_order:
+        for tier in DETAIL_TIERS:
+            b = buckets.get((person, tier))
+            if not b:
+                continue
+            groups = sorted(b["groups"], key=lambda g: (b["groups"][g], g))
+            out.append({
+                "name": _sheet_name(person, tier, used),
+                "person": person, "tier": tier, "year": int(year), "month": int(month),
+                "groups": groups,
+                "cells": b["cells"],
+                "actual": b["actual"],
+                "conv": b["conv"],
+                "total_actual": int(sum(b["actual"].values())),
+                "total_conv": norm_count(sum(float(v) for v in b["conv"].values())),
+                "scope": scope or "",
+            })
+    return out
+
+
+def _write_matrix_sheet(ws, spec: dict):
+    """写一页「人-档位」矩阵明细（对齐参考《工作登记表》版式）。"""
+    from calendar import monthrange
+    year, month = int(spec.get("year") or 0), int(spec.get("month") or 0)
+    groups = list(spec.get("groups") or [])
+    cells = spec.get("cells") or {}
+    actual = spec.get("actual") or {}
+    last_day = monthrange(year, month)[1] if year and month else 30
+    days = [date(year, month, d) for d in range(1, last_day + 1)]
+
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    hdr_font = Font(name="微软雅黑", size=11, bold=True)
+    date_font = Font(name="黑体", size=18, bold=True)
+    data_font = Font(name="宋体", size=14, bold=True)
+    total_a_font = Font(name="黑体", size=20, bold=True)
+    total_font = Font(name="宋体", size=11)
+    center = Alignment(horizontal="center", vertical="center")
+    head_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    try:
+        import i18n
+        _tr = i18n.tr
+    except Exception:
+        _tr = lambda x: x
+    headers = [None] + groups + [_tr("实际条数"), _tr("折算条数")]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=ci, value=h)
+        c.font = hdr_font
+        c.alignment = head_align
+        c.border = border
+    ws.row_dimensions[1].height = 60
+
+    first_g, last_g = 2, 1 + len(groups)
+    act_col, conv_col = last_g + 1, last_g + 2
+    L = get_column_letter
+
+    for i, d in enumerate(days):
+        r = 2 + i
+        iso = d.isoformat()
+        ca = ws.cell(row=r, column=1, value=d)
+        ca.number_format = "yyyy-mm-dd"
+        ca.font = date_font
+        ca.alignment = center
+        ca.border = border
+        for gi, g in enumerate(groups):
+            v = cells.get((iso, g))
+            cc = ws.cell(row=r, column=2 + gi, value=v if v not in (None, 0) else None)
+            cc.font = data_font
+            cc.alignment = center
+            cc.border = border
+        av = actual.get(iso)
+        c1 = ws.cell(row=r, column=act_col, value=av if av else None)
+        c1.font = data_font
+        c1.alignment = center
+        c1.border = border
+        c2 = ws.cell(row=r, column=conv_col,
+                     value=f"=SUM({L(first_g)}{r}:{L(last_g)}{r})")
+        c2.font = data_font
+        c2.alignment = center
+        c2.border = border
+
+    tr = 2 + len(days)
+    c = ws.cell(row=tr, column=1, value=_tr("合计"))
+    c.font = total_a_font
+    c.alignment = center
+    c.border = border
+    for gi in range(len(groups)):
+        col = 2 + gi
+        cl = L(col)
+        c = ws.cell(row=tr, column=col, value=f"=SUM({cl}2:{cl}{tr - 1})")
+        c.font = total_font
+        c.alignment = center
+        c.border = border
+    c = ws.cell(row=tr, column=act_col, value=int(spec.get("total_actual") or 0))
+    c.font = total_font
+    c.alignment = center
+    c.border = border
+    c = ws.cell(row=tr, column=conv_col,
+                value=f"=SUM({L(conv_col)}2:{L(conv_col)}{tr - 1})")
+    c.font = total_font
+    c.alignment = center
+    c.border = border
+
+    ws.column_dimensions["A"].width = 14
+    for gi in range(len(groups)):
+        ws.column_dimensions[L(2 + gi)].width = 12
+    ws.column_dimensions[L(act_col)].width = 10
+    ws.column_dimensions[L(conv_col)].width = 10
+    ws.freeze_panes = "B2"
+
+
 def _style_sheet(ws, headers, rows, title=""):
     try:
         import i18n
@@ -440,7 +652,7 @@ def _style_sheet(ws, headers, rows, title=""):
 
 
 def export_excel(path, t1_headers, t1_rows, t2_headers, t2_rows, meta: dict,
-                 t3_headers=None, t3_rows=None):
+                 t3_headers=None, t3_rows=None, detail_sheets=None):
     from openpyxl import Workbook
     try:
         import i18n
@@ -483,5 +695,8 @@ def export_excel(path, t1_headers, t1_rows, t2_headers, t2_rows, meta: dict,
                              f"折算{billing.base_tier_name()}条数：{weights}{_sc}）") if i18n else (f"剪辑师当日剪辑条数（{meta.get('day') or ''} · 仅已锁定单 · 按首次交片日 · 含号主自剪 · "
                              f"折算{billing.base_tier_name()}条数：{weights}{_sc}）")
         _style_sheet(ws3, t3_headers, t3_rows or [], title=title3)
+    for spec in (detail_sheets or []):
+        ws = wb.create_sheet(str(spec.get('name') or '明细'))
+        _write_matrix_sheet(ws, spec)
     wb.save(str(path))
     return str(path)

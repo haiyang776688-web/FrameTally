@@ -16,6 +16,8 @@ DEFAULT_CONFIG = {
     "last_user": {"role": "", "name": ""},
     # 内容检测的抽帧宽度（是否开启、抽帧帧率、自动/手动由管理员在共享盘全局设置里配置）
     "detect": {"width": 640},
+    # 待确认页「新单自动确认」按号主保存的开关与基线（v2.0 新增）
+    "auto_confirm": {},
     # 关闭窗口(X)时隐藏到右下角托盘继续运行（右键托盘图标退出）
     "close_to_tray": True,
     # 全局显示/隐藏窗口热键（空字符串=不启用）
@@ -86,6 +88,25 @@ def load_config() -> dict:
         except Exception:
             saved = {}
     return _merge_defaults(DEFAULT_CONFIG, saved)
+
+
+def migrate_detect_fps_20(cfg: dict) -> bool:
+    """v2.0 起自动检测帧率由 1.0 降为 0.5；只迁移旧值 1.0，不覆盖用户自定义值。"""
+    try:
+        if cfg.get("_detect_fps_migrated_20"):
+            return False
+        det = cfg.get("detect")
+        if isinstance(det, dict):
+            try:
+                old = float(det.get("fps", 0.5))
+            except Exception:
+                old = 0.5
+            if abs(old - 1.0) < 1e-6:
+                det["fps"] = 0.5
+        cfg["_detect_fps_migrated_20"] = True
+        return True
+    except Exception:
+        return False
 
 
 def save_config(cfg: dict, drop_keys=()):

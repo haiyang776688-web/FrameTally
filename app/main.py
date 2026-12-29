@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """剪辑团队交付系统 · 启动入口。"""
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -12,6 +15,7 @@ from PySide6.QtGui import QFont, QIcon  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import config as appcfg  # noqa: E402
+import crashlog as _crashlog  # noqa: E402
 import main_window  # noqa: E402
 
 QSS = """
@@ -127,6 +131,7 @@ QAbstractScrollArea::corner { background: transparent; }
 QFrame#orderCard { background: #ffffff; border: 1px solid #d8e4df; border-radius: 12px; }
 QFrame#orderCard:hover { border: 1px solid #9fd8c2; background: #f8fcfa; }
 QFrame#orderCard[sel="true"] { border: 1px solid #12a873; background: #eefaf4; }
+QFrame#orderCard[flash="true"] { border: 2px solid #f59e0b; background: #fff8e6; }
 QLabel#cardKey { color: #6b7f78; font-size: 12px; }
 QLabel#cardVal { color: #1c2e29; font-size: 13px; }
 QLabel#cardVal[bold="true"] { font-weight: 600; }
@@ -179,6 +184,7 @@ def _selftest():
         png = appcfg.assets_dir() / "logo.png"
         lines.append("icon=" + ("ok" if (ico.is_file() and png.is_file()) else f"FAIL({appcfg.assets_dir()})"))
         import version as appversion
+        lines.append("crashlog=" + ("ok" if (hasattr(_crashlog, "init_runtime_logs") and hasattr(_crashlog, "begin_run")) else "FAIL"))
         lines.append(f"app_version={appversion.APP_VERSION}")
         lines.append("rules=" + ("ok" if rules.eval_rule(rules.rule_high(), 95) == 2 else "FAIL"))
         lines.append(f"count_step={gsettings.option('count_step', 0.5)} detect_enabled={gsettings.option('detect_enabled', False)}")
@@ -232,7 +238,73 @@ def _selftest():
         pass
 
 
+
+def _identity_label(cfg):
+    try:
+        lu = cfg.get("last_user") if isinstance(cfg, dict) else None
+        if not isinstance(lu, dict) or not (lu.get("role") or lu.get("name")):
+            return "未登录"
+        role = str(lu.get("role") or "")
+        name = str(lu.get("name") or "")
+        cn = {"owner": "号主", "editor": "剪辑师", "admin": "管理员"}.get(role, role or "未登录")
+        return f"{cn}-{name}" if name else cn
+    except Exception:
+        pass
+    return "未知"
+
+
+def _log_startup_perf(data_dir, t0, t_init, t_app, t_win, t_show, version="") -> str:
+    """启动各阶段耗时打点写 error.log（perf.startup），便于后续版本对比优化效果。"""
+    try:
+        def _ms(x):
+            return int((float(x) - float(t0)) * 1000)
+        body = (f"init={_ms(t_init)}ms app={_ms(t_app)}ms window={_ms(t_win)}ms show={_ms(t_show)}ms "
+                f"version={version} pid={os.getpid()}")
+        _crashlog.log_error(data_dir, "perf.startup", body)
+        return body
+    except Exception:
+        return ""
+
+
+def _cleanup_legacy_thumbs():
+    try:
+        import thumbs as _thumbs
+        return _thumbs.cleanup_legacy_temp_cache()
+    except Exception:
+        return 0
+
+
+def _show_last_crash_notice(win, prev, data_dir):
+    """上次运行没正常退出时提示一次；诊断日志只保存在本机 data/，不上传。"""
+    try:
+        from PySide6.QtWidgets import QMessageBox
+        logs = []
+        try:
+            logs = _crashlog.latest_logs(data_dir)
+        except Exception:
+            logs = []
+        started = str((prev or {}).get("startedAt") or "未知时间")
+        ver = str((prev or {}).get("version") or "")
+        lines = [f"上次运行开始于 {started}" + (f"（v{ver}）" if ver else "") + "，没有正常退出，可能发生了闪退。",
+                 "", "诊断日志仅保存在本机（不会上传）："]
+        if logs:
+            lines += [f"· {p}" for p in logs]
+        else:
+            lines.append(f"· {data_dir}（crash-日期.log / error.log / qt.log / dumps）")
+        lines += ["", "如果再出现闪退，可把上述日志提供给维护者排查。"]
+        box = QMessageBox(win)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("上次运行未正常退出")
+        box.setText("检测到上次运行异常结束（可能是闪退）")
+        box.setInformativeText("\n".join(lines))
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+    except Exception:
+        pass
+
+
 def main():
+    _t0 = time.perf_counter()
     try:
         import media
         media.disable_os_error_dialogs()
@@ -246,6 +318,38 @@ def main():
         _QGA.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     except Exception:
         pass
+    # 崩溃/异常诊断日志：只写本机 data/（crash-日期.log / error.log / qt.log / running.flag / dumps）
+    try:
+        import version as _ver
+        _app_ver = str(getattr(_ver, "APP_VERSION", ""))
+    except Exception:
+        _app_ver = ""
+    try:
+        _ddir = appcfg.data_dir()
+    except Exception:
+        _ddir = None
+    if _ddir is not None:
+        try:
+            _crashlog.init_runtime_logs(_ddir, version=_app_ver)
+        except Exception:
+            pass
+        try:
+            if getattr(sys, "frozen", False):
+                _crashlog.enable_wer_local_dumps(Path(sys.executable).name, _crashlog.dumps_dir_for(_ddir))
+        except Exception:
+            pass
+    _prev_run = None
+    if _ddir is not None:
+        try:
+            _prev_run = _crashlog.begin_run(_ddir, version=_app_ver)
+        except Exception:
+            _prev_run = None
+    # 后台清理旧版误写到系统临时目录的缩略图缓存（不阻塞启动）
+    try:
+        threading.Thread(target=_cleanup_legacy_thumbs, name="LegacyThumbCleanup", daemon=True).start()
+    except Exception:
+        pass
+    _t_init = time.perf_counter()
     app = QApplication(sys.argv)
     try:
         import i18n
@@ -260,6 +364,11 @@ def main():
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
     app.setStyleSheet(build_qss())
+    if _ddir is not None:
+        try:
+            _crashlog.install_qt_handler(_ddir)
+        except Exception:
+            pass
     try:
         for _nm in ("logo.ico", "logo.png"):
             _ip = appcfg.assets_dir() / _nm
@@ -268,9 +377,32 @@ def main():
                 break
     except Exception:
         pass
+    _t_app = time.perf_counter()
     win = main_window.MainWindow()
+    _t_win = time.perf_counter()
     win.show()
-    sys.exit(app.exec())
+    _t_show = time.perf_counter()
+    if _ddir is not None:
+        try:
+            _log_startup_perf(_ddir, _t0, _t_init, _t_app, _t_win, _t_show, version=_app_ver)
+        except Exception:
+            pass
+    if _prev_run and _ddir is not None:
+        try:
+            from PySide6.QtCore import QTimer as _QTimer
+            _QTimer.singleShot(1500, lambda: _show_last_crash_notice(win, _prev_run, _ddir))
+        except Exception:
+            pass
+    rc = 0
+    try:
+        rc = app.exec()
+    finally:
+        if _ddir is not None:
+            try:
+                _crashlog.end_run(_ddir, reason="normal")
+            except Exception:
+                pass
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

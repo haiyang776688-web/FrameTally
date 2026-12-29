@@ -127,6 +127,66 @@ def _order_hist_ts(o: dict) -> str:
                str(o.get("returnedAt") or ""))
 
 
+def count_adjust_suggest(o: dict) -> int:
+    """按「修改满 3 次 +1、满 4 次 +2、满 5 次 +3…」算本次还可按规则加几条（修改次数=版本 V2/V3/V4，不含首次）。"""
+    try:
+        rev = int(o.get("reviseCount") or 0)
+        if rev < 3:
+            return 0
+        want_total = rev - 2
+        got = 0.0
+        for a in (o.get("adjustList") or []):
+            if isinstance(a, dict) and a.get("kind") == "rule" and not a.get("declined"):
+                got += float(a.get("delta") or 0)
+        return max(0, int(round(want_total - got)))
+    except Exception:
+        return 0
+
+def count_adjust_text(o: dict) -> str:
+    """卡片上展示的人工调条摘要（无调整返回空串）。"""
+    try:
+        adj = float(o.get("countAdjust") or 0)
+    except Exception:
+        adj = 0.0
+    if abs(adj) < 1e-9:
+        return ""
+    sign = "+" if adj > 0 else "-"
+    fault = ""
+    for a in reversed(o.get("adjustList") or []):
+        if isinstance(a, dict) and abs(float(a.get("delta") or 0)) > 1e-9 and a.get("fault"):
+            fault = COUNT_FAULT_LABELS.get(a.get("fault"), "")
+            break
+    s = f"人工 {sign}{billing.fmt_count(abs(adj))} 条" + (f"（{fault}）" if fault else "")
+    return s
+
+def count_adjust_display(o: dict, owner_view: bool = True):
+    """返回 (卡片文字, tooltip)。owner_view=True 时修改满 3 次且未判定会提示「可判 +N 条」。"""
+    lines = []
+    for a in (o.get("adjustList") or []):
+        if not isinstance(a, dict):
+            continue
+        d = float(a.get("delta") or 0)
+        fl = COUNT_FAULT_LABELS.get(a.get("fault") or "", "")
+        when = str(a.get("ts") or "").replace("T", " ")[5:16]
+        if abs(d) < 1e-9:
+            desc = "判定不加条"
+        else:
+            desc = f"{'+' if d > 0 else ''}{billing.fmt_count(d)} 条"
+        row = f"{when} {a.get('by') or ''} {desc}" + (f"（{fl}）" if fl else "")
+        if a.get("reason"):
+            row += f"：{a.get('reason')}"
+        lines.append(row.strip())
+    txt = count_adjust_text(o)
+    rev = int(o.get("reviseCount") or 0)
+    ver = int(o.get("version") or 1)
+    if owner_view and not txt and rev >= 3:
+        sug = count_adjust_suggest(o)
+        txt = f"修改 {rev} 次，可判 +{sug} 条" if sug > 0 else f"修改 {rev} 次 · 已判定"
+    tip = f"修改次数：{rev} 次（按版本 V{ver}，不含首次提交 V1）"
+    if lines:
+        tip += "\n人工调条记录：\n" + "\n".join(lines)
+    return txt, tip
+
 def urgent_display_name(name: str) -> str:
     """任务大厅加急任务显示名：去掉『加急/急急急…』前缀，统一换成醒目的【加急】。"""
     nm = (name or "").strip()
@@ -136,6 +196,12 @@ def urgent_display_name(name: str) -> str:
     if naming._URGENT_RE.match(rest):
         rest = naming._URGENT_RE.sub("", rest, count=1).strip()
     return f"{pre}【加急】{rest}".strip()
+
+
+COUNT_FAULT_LABELS = {"client": "客户原因", "editor": "剪辑师原因", "both": "双方原因",
+                      "other": "其他", "": "未说明"}
+CONFIRM_CARD_PAGE_SIZE = 30      # 待确认页卡片首批/每次「显示更多」张数
+HIST_CARD_PAGE_SIZE = 30         # 交付记录卡片墙首批/每次「显示更多」张数
 
 
 _ORDER_VFILE_RE = re.compile(r"^v\d{3}\.json$", re.IGNORECASE)
@@ -872,6 +938,9 @@ class TaskTagDialog(QDialog):
         return self._current_tag()
 
 
+HALL_PAGE_SIZE = 60      # 任务大厅首屏/每次「显示更多」渲染的行数（避免一次创建上千行控件卡顿）
+
+
 class TaskHallTab(QWidget):
     def __init__(self, mw):
         super().__init__()
@@ -883,6 +952,10 @@ class TaskHallTab(QWidget):
         self._filling = False
         self._last_op_w = 140
         self._fill_fp = None
+        self._hall_limit = HALL_PAGE_SIZE
+        self._hall_ctx = None
+        self._created_ts = time.time()
+        self._boot_scan_logged = False
         self._op_hint_cache = {}
         self._suppress_refresh = False
         self._pending_refresh = False
@@ -904,7 +977,11 @@ class TaskHallTab(QWidget):
         self.tick.timeout.connect(self._tick)
         self.tick.start(15000)
         # 启动首次扫描错峰 0.2~5.2 秒（避免 40+ 客户端同时打开时一起扫共享盘）
-        QTimer.singleShot(200 + random.randint(0, 5000), self.refresh)
+        # 用子对象定时器（随页面销毁）：避免切身份销毁页面后，遗留的 singleShot 回调还去扫共享盘/碰已删控件
+        self._boot_timer = QTimer(self)
+        self._boot_timer.setSingleShot(True)
+        self._boot_timer.timeout.connect(self.refresh)
+        self._boot_timer.start(200 + random.randint(0, 5000))
 
     def _build(self):
         lay = QVBoxLayout(self)
@@ -938,7 +1015,8 @@ class TaskHallTab(QWidget):
         self.btn_tomorrow.setObjectName("ghost")
         self.btn_tomorrow.clicked.connect(lambda: self._set_view_date(date.today() + timedelta(days=1)))
         top.addWidget(self.btn_tomorrow)
-        self.chk_week = QCheckBox("近 7 天未领")
+        self.chk_week = QCheckBox(i18n.tr("近 3 天未领"))
+        self.chk_week.setToolTip(i18n.tr("查看最近 3 天（今天及之前 2 天）还没领取的任务；任务大厅扫描范围也同步缩到 3 天，更快"))
         self.chk_week.toggled.connect(self._on_week_toggle)
         top.addWidget(self.chk_week)
         self.btn_refresh = QPushButton("刷新")
@@ -949,7 +1027,7 @@ class TaskHallTab(QWidget):
         self.btn_trash.setToolTip("查看已删除的任务包：可打开位置、一键恢复回原日期目录\n"
                                   "（回收站保留天数与设置里『自动清理』一致，过期自动清理）")
         self.btn_trash.clicked.connect(self._open_recycle)
-        self.btn_trash.setVisible(self.mw.current.get("role", "") == "owner")
+        self.btn_trash.setVisible(self.mw.current.get("role", "") in ("owner", "admin"))
         top.addWidget(self.btn_trash)
         lay.addLayout(top)
 
@@ -1040,6 +1118,23 @@ class TaskHallTab(QWidget):
         self.cols = TableColumns(self, self.table, "task_hall", exclude=(0,), reset_cb=self._auto_layout)
         lay.addWidget(self.table, 1)
 
+        # 大列表分批渲染：默认先渲染前 HALL_PAGE_SIZE 行，点「显示更多」再追加
+        self.more_bar = QWidget()
+        mb = QHBoxLayout(self.more_bar)
+        mb.setContentsMargins(0, 0, 0, 0)
+        mb.setSpacing(8)
+        self.more_lbl = QLabel("")
+        self.more_lbl.setObjectName("muted")
+        mb.addWidget(self.more_lbl)
+        mb.addStretch(1)
+        self.btn_more = QPushButton(i18n.tr("显示更多"))
+        self.btn_more.setObjectName("ghost")
+        self.btn_more.setToolTip(f"每次再多显示 {HALL_PAGE_SIZE} 条任务（一次渲染太多行会拖慢界面）")
+        self.btn_more.clicked.connect(self._show_more)
+        mb.addWidget(self.btn_more)
+        self.more_bar.setVisible(False)
+        lay.addWidget(self.more_bar)
+
         copy_row = QHBoxLayout()
         copy_row.setSpacing(8)
         self.progress = QProgressBar()
@@ -1059,9 +1154,11 @@ class TaskHallTab(QWidget):
     # ---------------- 号主标签
 
     def _preferred_owner(self, owners=None):
-        """当前身份优先的号主：号主=自己；剪辑师=绑定的第一个有效号主，无绑定回退最近领取任务所属号主。"""
+        """当前身份优先的号主：号主自己；剪辑师为绑定号主（无绑定则最近领取/交付的号主）；管理员默认全部号主。"""
         owners = list(owners if owners is not None else self._owner_names())
         role, name = self.mw.current.get("role", ""), self.mw.current.get("name", "")
+        if role == "admin" and "__ALL__" in owners:
+            return "__ALL__"
         if role == "owner" and name in owners:
             return name
         if role == "editor" and name:
@@ -1102,9 +1199,11 @@ class TaskHallTab(QWidget):
         for it in self.items_all:
             if it.get("owner") and it["owner"] not in owners:
                 owners.append(it["owner"])
+        if self.mw.current.get("role") == "admin":
+            owners = ["__ALL__"] + owners
         pref = self._preferred_owner(owners)
         if pref in owners:
-            # 打开软件/刷新时优先显示自己的号主：把本人号主标签置顶，其余号主在后可切换
+            # 自己的号主置顶显示；其余号主仍排在后面可切换
             owners = [pref] + [o for o in owners if o != pref]
         self.owners = owners
         cur = self._active_owner()
@@ -1113,6 +1212,13 @@ class TaskHallTab(QWidget):
         while self.owner_tabs.count():
             self.owner_tabs.removeTab(0)
         for o in owners:
+            if o == "__ALL__":
+                mine = list(self.items_all)
+                u = sum(1 for it in mine if not it["claimed_by"])
+                idx = self.owner_tabs.addTab(f"全部号主（待领 {u}）")
+                self.owner_tabs.setTabData(idx, o)
+                self.owner_tabs.setTabToolTip(idx, f"全部号主：共 {len(mine)} 个任务包，待领取 {u} 个；管理员可管理全部号主任务")
+                continue
             mine = [it for it in self.items_all if it["owner"] == o]
             u = sum(1 for it in mine if not it["claimed_by"])
             idx = self.owner_tabs.addTab(f"{o}（待领 {u}）")
@@ -1134,13 +1240,13 @@ class TaskHallTab(QWidget):
 
     def _view_label(self):
         if self.chk_week.isChecked():
-            return "近 7 天"
+            return "近 3 天"
         d = self._selected_date()
         return f"{d.month}月{d.day}日"
 
     def _update_sub(self):
         if self.chk_week.isChecked():
-            self.sub.setText("近 7 天未领任务（按号主分标签，可切换其他号主领取）")
+            self.sub.setText(i18n.tr("近 3 天未领任务（按号主分标签，可切换其他号主领取）"))
         else:
             self.sub.setText(
                 f"查看 {self._view_label()} 的任务（按号主分标签，可切换其他号主领取）；"
@@ -1173,10 +1279,11 @@ class TaskHallTab(QWidget):
 
     def _update_status(self):
         owner = self._active_owner()
-        mine = [it for it in self.items_all if it["owner"] == owner]
+        mine = list(self.items_all) if owner == "__ALL__" else [it for it in self.items_all if it["owner"] == owner]
         unclaimed = sum(1 for it in mine if not it["claimed_by"])
         t = self.last_refresh.strftime("%H:%M:%S") if self.last_refresh else "—"
-        txt = (f"上次刷新 {t} · 查看 {self._view_label()} · {owner or '未选号主'}："
+        _olab = "全部号主" if owner == "__ALL__" else (owner or "未选号主")
+        txt = (f"上次刷新 {t} · 查看 {self._view_label()} · {_olab}："
                f"{len(mine)} 个任务包，待领取 {unclaimed} 个")
         if len(self.owners) > 1:
             all_u = sum(1 for it in self.items_all if not it["claimed_by"])
@@ -1233,6 +1340,16 @@ class TaskHallTab(QWidget):
     def _on_scanned(self, items):
         self.btn_refresh.setEnabled(True)
         self.items_all = list(items or [])
+        if not getattr(self, "_boot_scan_logged", False):
+            self._boot_scan_logged = True
+            try:
+                import crashlog as _cl
+                _t0 = float(getattr(self, "_created_ts", 0.0) or 0.0)
+                if _t0 > 0:
+                    _cl.log_error(appcfg.data_dir(), "perf.task_scan",
+                                  f"elapsed_ms={int((time.time() - _t0) * 1000)} items={len(self.items_all)}")
+            except Exception:
+                pass
         # 一次性读入全部领取记录：既附带个人标签（进度 / 制作顺序 / 备注），也缓存本地目录信息，
         # 避免填充表格时每行再去共享盘读文件（之前多行刷新会明显卡顿）
         try:
@@ -1243,9 +1360,12 @@ class TaskHallTab(QWidget):
                     continue
                 if _c.get("taskKey"):
                     _claims[_c["taskKey"]] = _c
-                for _k in ("newName", "currentName", "originalName"):
+                for _k in ("newName", "currentName"):
                     if _c.get(_k):
                         _by_name.setdefault(_c[_k], _c)
+                # originalName 兜底只用于未领取/已放弃的记录，避免把同名另一个已领取文件夹的记录错配过来
+                if _c.get("originalName") and not (_c.get("claimedBy") and _c.get("status") != "released"):
+                    _by_name.setdefault(_c["originalName"], _c)
             for _it in self.items_all:
                 _rec = _claims.get(_it.get("task_key"))
                 if _rec is None:
@@ -1271,6 +1391,8 @@ class TaskHallTab(QWidget):
         role = self.mw.current.get("role", "")
         actor = self.mw.current.get("name", "")
         owner = self._active_owner()
+        if role == "admin":
+            return bool(owner)
         return role == "owner" and bool(owner) and actor == owner
 
     def _open_recycle(self):
@@ -1422,7 +1544,7 @@ class TaskHallTab(QWidget):
             pass
         return super().eventFilter(obj, ev)
 
-    def _fill_fingerprint(self, items, role, actor, owner, can_manage, tokens, total_n):
+    def _fill_fingerprint(self, items, role, actor, owner, can_manage, tokens, total_n, filtered_n=None):
         """任务大厅表格展示快照：相同则不重建整表（保留滚动位置/选中态，减少定时刷新卡顿）。"""
         parts = []
         for it in items:
@@ -1435,7 +1557,9 @@ class TaskHallTab(QWidget):
                 bool(it.get("is_lnk")), bool(it.get("real_exists")), bool(it.get("is_repurchase")),
                 tg_key, local_ok,
             ))
-        return (role, actor, owner, can_manage, tuple(tokens), total_n, tuple(parts))
+        if filtered_n is None:
+            filtered_n = len(parts)
+        return (role, actor, owner, can_manage, tuple(tokens), total_n, filtered_n, tuple(parts))
 
     def _fix_check_col(self, can_manage):
         """剪辑端隐藏勾选列（列0）时重新隐藏一次刷新表头偏移，修复自定义列宽下左侧残留空白列。"""
@@ -1464,7 +1588,7 @@ class TaskHallTab(QWidget):
         actor = self.mw.current.get("name", "")
         owner = self._active_owner()
         can_manage = self._can_manage_here()
-        items = [it for it in self.items_all if it["owner"] == owner]
+        items = list(self.items_all) if owner == "__ALL__" else [it for it in self.items_all if it["owner"] == owner]
         # 搜索框：只在当前号主的任务里过滤（空格分隔多个关键词，需同时命中）
         total_n = len(items)
         kw = (self._search_kw or "").strip().lower()
@@ -1479,11 +1603,23 @@ class TaskHallTab(QWidget):
         # 加急任务置顶（同类保持原顺序）；未加急任务顺延在后
         items.sort(key=lambda it: 0 if it.get("urgent") else 1)
         self.items = items
-        fp = self._fill_fingerprint(items, role, actor, owner, can_manage, tokens, total_n)
+        # 视图上下文（号主 / 查看日期 / 搜索词）变化时重置为第一页，避免换视图后残留上一视图的展开页数
+        ctx = (owner, self._view_label(), getattr(self, "_search_kw", ""))
+        if ctx != self._hall_ctx:
+            self._hall_ctx = ctx
+            self._hall_limit = HALL_PAGE_SIZE
+        filtered_n = len(items)
+        try:
+            _lim = max(1, int(self._hall_limit or HALL_PAGE_SIZE))
+        except Exception:
+            _lim = HALL_PAGE_SIZE
+        shown = items[:_lim]
+        fp = self._fill_fingerprint(shown, role, actor, owner, can_manage, tokens, total_n, filtered_n)
         if fp == self._fill_fp:
             # 数据与筛选完全没变（如定时刷新/重复点击刷新）：不重建表格，避免闪烁和滚动位置丢失
             self._sync_header_check()
             self._update_batch_bar()
+            self._update_more_bar(filtered_n, len(shown))
             return
         self._fill_fp = fp
         t = self.table
@@ -1499,21 +1635,22 @@ class TaskHallTab(QWidget):
             if not items:
                 t.setRowCount(0)
                 t.setRowCount(1)
+                _oshow = "全部号主" if owner == "__ALL__" else (owner or "—")
                 if tokens:
-                    msg = (f"没有匹配「{self._search_kw}」的任务：只在当前号主「{owner or '—'}」的 {total_n} 个任务里搜索。\n"
+                    msg = (f"没有匹配「{self._search_kw}」的任务：只在当前号主「{_oshow}」的 {total_n} 个任务里搜索。\n"
                            "换个关键词，或按 Esc / 点搜索框右侧 × 清空搜索显示全部。")
                 elif owner:
-                    msg = (f"「{owner}」在 {self._view_label()} 没有任务目录。"
-                           f"可切换上方其他号主标签，或修改右上角『查看日期』/勾选『近 7 天未领』；"
+                    msg = (f"「{_oshow}」在 {self._view_label()} 没有任务目录。"
+                           f"可切换上方其他号主标签，或修改右上角『查看日期』/勾选『近 3 天未领』；"
                            "也可到『设置』点『测试扫描』检查共享盘目录识别情况。")
                 else:
                     msg = "共享盘当前没有可扫描的任务目录（确认共享盘根目录配置，或在『设置』中初始化）"
                 t.setItem(0, 1, mk_item(msg, color=C_GRAY))
                 t.setSpan(0, 0, 1, 6)
             else:
-                t.setRowCount(len(items))
+                t.setRowCount(len(shown))
                 urg_bg = QColor("#fff4e6")
-                for r, it in enumerate(items):
+                for r, it in enumerate(shown):
                     urgent = bool(it.get("urgent"))
                     # 0) 勾选列（仅号主自己的号主标签可见）
                     ci = QTableWidgetItem()
@@ -1602,6 +1739,7 @@ class TaskHallTab(QWidget):
         if not items:
             self._sync_header_check()
             self._update_batch_bar()
+            self._update_more_bar(0, 0)
             return
         self._last_op_w = max_op_w
         if not self.cols.apply():
@@ -1611,6 +1749,7 @@ class TaskHallTab(QWidget):
         self._stretch_last_col()
         self._sync_header_check()
         self._update_batch_bar()
+        self._update_more_bar(filtered_n, len(shown))
 
     def _stretch_last_col(self):
         """列总宽小于表格可用宽度时，把余量补到最后可见列（操作列），右侧不留空白。"""
@@ -1649,9 +1788,12 @@ class TaskHallTab(QWidget):
 
     # ---------------- 批量操作（仅号主自己的号主标签）
 
-    def _finish_batch(self, title, detail, ok_count, errs, skip_count=0):
+    def _finish_batch(self, title, detail, ok_count, errs, skip_count=0, refresh=True):
         self.selected_keys.clear()
-        self.refresh()
+        if refresh:
+            self.refresh()
+        else:
+            self._local_rebuild()
         lines = [f"{title}：成功 {ok_count} 个" + (f"，跳过/失败 {len(errs)} 个" if errs else "")]
         if detail:
             lines.insert(0, detail)
@@ -1700,11 +1842,13 @@ class TaskHallTab(QWidget):
         errs = []
         for it in items:
             try:
-                library.move_task(self.mw.store, it, target, actor)
+                res = library.move_task(self.mw.store, it, target, actor)
                 ok += 1
+                self._patch_after(it, "move", res, rebuild=False)
             except Exception as e:
                 errs.append(f"{it['name']}：{e}")
-        self._finish_batch("批量移动", f"目标日期：{target.month}月{target.day}日（{target.isoformat()}）", ok, errs)
+        self._finish_batch("批量移动", f"目标日期：{target.month}月{target.day}日（{target.isoformat()}）", ok, errs,
+                           refresh=False)
 
     def _do_batch_move_custom(self, items):
         default_txt = self._selected_date().isoformat()
@@ -1736,11 +1880,12 @@ class TaskHallTab(QWidget):
                 skip += 1
                 continue
             try:
-                library.rename_task(self.mw.store, it, new_name, actor)
+                res = library.rename_task(self.mw.store, it, new_name, actor)
                 ok += 1
+                self._patch_after(it, "rename", res, rebuild=False)
             except Exception as e:
                 errs.append(f"{it['name']} → {new_name}：{e}")
-        self._finish_batch("批量重命名", "", ok, errs, skip_count=skip)
+        self._finish_batch("批量重命名", "", ok, errs, skip_count=skip, refresh=False)
 
     def _batch_release(self):
         items = self._selected_items()
@@ -1771,13 +1916,14 @@ class TaskHallTab(QWidget):
         for it in targets:
             try:
                 admin = it.get("claimed_by") != actor
-                library.release_task(self.mw.store, it, actor, admin=admin)
+                res = library.release_task(self.mw.store, it, actor, admin=admin)
                 ok += 1
+                self._patch_after(it, "release", res, rebuild=False)
             except Exception as e:
                 errs.append(f"{it['name']}：{e}")
         if no_claim:
             errs.append(f"未领取跳过 {no_claim} 个")
-        self._finish_batch("批量放弃", "", ok, errs)
+        self._finish_batch("批量放弃", "", ok, errs, refresh=False)
 
     def _batch_delete(self):
         items = self._selected_items()
@@ -1799,11 +1945,12 @@ class TaskHallTab(QWidget):
         errs = []
         for it in items:
             try:
-                library.delete_task(self.mw.store, it, actor, soft=True)
+                res = library.delete_task(self.mw.store, it, actor, soft=True)
                 ok += 1
+                self._patch_after(it, "delete", res, rebuild=False)
             except Exception as e:
                 errs.append(f"{it['name']}：{e}")
-        self._finish_batch("批量删除", "已移入回收站", ok, errs)
+        self._finish_batch("批量删除", "已移入回收站", ok, errs, refresh=False)
 
     # ---------------- 操作列按钮
 
@@ -1836,7 +1983,8 @@ class TaskHallTab(QWidget):
         h.setContentsMargins(2, 1, 2, 1)
         h.setSpacing(4)
         claimed = it.get("claimed_by") or ""
-        can_manage = (role == "owner" and actor == owner and it.get("owner") == actor)
+        can_manage = ((role == "admin" and bool(owner))
+                      or (role == "owner" and actor == owner and it.get("owner") == actor))
         _tg0 = it.get("personal_tag") if isinstance(it.get("personal_tag"), dict) else None
         local_ok = bool(self._local_path_for(it)) if claimed == actor else False
         sig = (can_manage, claimed == actor, bool(claimed), local_ok,
@@ -1854,9 +2002,15 @@ class TaskHallTab(QWidget):
                 b.clicked.connect(lambda _=False, x=it: self._copy_local(x))
                 h.addWidget(b)
         elif not claimed:
-            b = self._small_btn("领取", "改名为（自己）原名" + ("并复制到本地工作目录" if self.mw.cfg.get("claim_auto_copy", True) else "（当前设置为领取后手动点『复制到本地』）"))
-            b.clicked.connect(lambda _=False, x=it: self.claim(x))
-            h.addWidget(b)
+            if role == "admin":
+                b = self._small_btn("未领取")
+                b.setEnabled(False)
+                b.setToolTip("管理员请在右侧使用『指派』或管理操作")
+                h.addWidget(b)
+            else:
+                b = self._small_btn("领取", "改名为（自己）原名" + ("并复制到本地工作目录" if self.mw.cfg.get("claim_auto_copy", True) else "（当前设置为领取后手动点『复制到本地』）"))
+                b.clicked.connect(lambda _=False, x=it: self.claim(x))
+                h.addWidget(b)
         else:
             b = self._small_btn("已领")
             b.setEnabled(False)
@@ -1896,12 +2050,12 @@ class TaskHallTab(QWidget):
         if claimed == actor and not can_manage:
             h.addWidget(self._make_move_btn(it))
 
-        # 3) 号主管理按钮（只管自己名下任务）
+        # 3) 号主/管理员管理按钮（管理员可管理所有号主任务）
         if can_manage:
             if it.get("urgent"):
                 b_urg = self._small_btn("取消加急", "去掉任务名前面的『加急』前缀，恢复正常名称")
             else:
-                b_urg = self._small_btn("加急", "在任务名前加『加急』前缀（如 加急示例客户群一个月），剪辑师一眼能看到")
+                b_urg = self._small_btn("加急", "在任务名前加『加急』前缀（如 加急12.5示例客户群一个月），剪辑师一眼能看到")
             b_urg.setObjectName("opWarn" if not it.get("urgent") else "opBtn")
             b_urg.clicked.connect(lambda _=False, x=it, u=(not it.get("urgent")): self._set_urgent(x, u))
             h.addWidget(b_urg)
@@ -1909,21 +2063,7 @@ class TaskHallTab(QWidget):
             h.addWidget(self._make_move_btn(it))
 
             if not claimed:
-                ab = self._small_btn("指派", "指派剪辑师领取：改名为（剪辑师）原名并登记领取；不复制到对方本地")
-                amenu = QMenu(ab)
-                try:
-                    eds = self.mw.store.editor_names()
-                except Exception:
-                    eds = []
-                if not eds:
-                    a0 = amenu.addAction("（还没有剪辑师，请先到『设置』添加）")
-                    a0.setEnabled(False)
-                else:
-                    for ed in eds:
-                        act = amenu.addAction(f"指派给：{ed}")
-                        act.triggered.connect(lambda _=False, x=it, e=ed: self._assign_to(x, e))
-                ab.setMenu(amenu)
-                h.addWidget(ab)
+                h.addWidget(self._build_assign_menu(it))
 
             b = self._small_btn("重命名", "修改任务目录/快捷方式名称（同步领取记录）")
             b.clicked.connect(lambda _=False, x=it: self._rename_task(x))
@@ -1950,6 +2090,249 @@ class TaskHallTab(QWidget):
             self._op_hint_cache[sig] = hint
         w._op_hint = hint
         return w
+
+    def _acct_names_local(self):
+        try:
+            accts = self.mw.store.load_accounts()
+            editors = [e.get("name", "") for e in accts.get("editors", []) if e.get("name")]
+            owners = [o.get("name", "") for o in accts.get("owners", []) if o.get("name")]
+            return editors, owners
+        except Exception:
+            return [], []
+
+    def _reload_item_claim(self, it):
+        """只重读这一条任务的领取记录（单个小文件），让本地更新后的按钮/本地路径/标签保持准确。"""
+        try:
+            rec, _p = library._find_claim_record(self.mw.store, it)
+        except Exception:
+            rec = None
+        try:
+            if isinstance(rec, dict):
+                it["_claim_rec"] = rec
+                it["_claim_loaded"] = True
+                tg = rec.get("personalTag")
+                it["personal_tag"] = tg if isinstance(tg, dict) else None
+            else:
+                it["_claim_rec"] = None
+                it["_claim_loaded"] = True
+                it["personal_tag"] = None
+        except Exception:
+            pass
+
+    def _reanalyze_item(self, it, new_name, new_path=None):
+        """按共享盘上的新名字重算这一条的展示字段（等价于 scan_tasks 对单条任务的解析）。"""
+        editors, owners = self._acct_names_local()
+        try:
+            info = naming.analyze(new_name, editors=editors, owners=owners)
+        except Exception:
+            info = {}
+        it["name"] = new_name
+        if new_path is not None:
+            it["path"] = str(new_path)
+        if info:
+            it["base_name"] = info.get("base_name") or new_name
+            it["bracket"] = info.get("bracket", "")
+            it["bracket_kind"] = info.get("bracket_kind", "")
+            it["claimed_by"] = info.get("claimer", "") if info.get("bracket_kind") in ("editor", "owner") else ""
+            it["status_tag"] = info.get("status_tag", "")
+            it["urgent"] = bool(info.get("urgent"))
+            it["group_name"] = info.get("group_name", "") or it.get("group_name", "")
+            it["is_repurchase"] = bool(info.get("is_repurchase"))
+            it["date_str"] = info.get("date_str", "")
+            it["period"] = info.get("period", "")
+            it["tier_hint"] = info.get("tier_hint", "")
+            it["analysis"] = info
+            try:
+                gk = library._resolve_group_for_info(self.mw.store, it.get("owner", ""), info, None)
+                if gk:
+                    it["group_key"] = gk
+            except Exception:
+                pass
+            try:
+                _old_key = it.get("task_key") or ""
+                _new_base = library.task_key(it.get("owner", ""), it.get("date_dir", ""),
+                                             info.get("base_name") or new_name)
+                # v2.0.2：重名重复文件夹的 task_key 带 ~后缀，重算时保留后缀（避免与同名文件夹撞键）
+                it["task_key"] = library.key_carry_dup(_old_key, _new_base)
+            except Exception:
+                pass
+
+    def _in_current_view(self, it):
+        """本地更新后判断该任务是否仍属于当前视图（单日 / 近 3 天）。"""
+        try:
+            if self.chk_week.isChecked():
+                d0 = date.fromisoformat(str(it.get("date") or ""))
+                today = date.today()
+                return (today - timedelta(days=2)) <= d0 <= today
+            return str(it.get("date") or "") == self._selected_date().isoformat()
+        except Exception:
+            return True
+
+    def _local_rebuild(self):
+        """本地数据变了之后：刷新号主标签、状态行与表格（不访问共享盘扫描）。"""
+        try:
+            self._rebuild_owner_tabs()
+        except Exception:
+            pass
+        try:
+            self._update_status()
+        except Exception:
+            pass
+        try:
+            self._fill()
+        except Exception:
+            pass
+
+    def _patch_after(self, it, kind, res=None, rebuild=True):
+        """任务大厅写操作完成后：本地更新该条目 → 就地刷新（不整页重扫共享盘）。
+
+        kind: urgent / rename / release / assign / move / delete / repair / claim / copy
+        """
+        res = res or {}
+        try:
+            if kind == "delete":
+                self.items_all = [x for x in self.items_all if x is not it]
+                self.selected_keys.discard(it.get("task_key"))
+            elif kind == "move":
+                new_path = res.get("new_path")
+                if res.get("date"):
+                    it["date"] = res.get("date")
+                if res.get("date_dir"):
+                    it["date_dir"] = res.get("date_dir")
+                try:
+                    _dt = date.fromisoformat(str(res.get("date")))
+                    it["date_label"] = f"{_dt.month}月{_dt.day}日"
+                except Exception:
+                    pass
+                if res.get("new_name"):
+                    self._reanalyze_item(it, res.get("new_name"), new_path)
+                elif new_path is not None:
+                    it["path"] = str(new_path)
+                if res.get("taskKey"):
+                    it["task_key"] = res.get("taskKey")
+                if not self._in_current_view(it):
+                    self.items_all = [x for x in self.items_all if x is not it]
+                self._reload_item_claim(it)
+            elif kind == "repair":
+                it["real_exists"] = True
+                if res.get("target"):
+                    it["real_path"] = str(res.get("target"))
+            elif kind in ("claim", "copy"):
+                nm = res.get("new_name") or it.get("name") or ""
+                if nm and nm != it.get("name"):
+                    try:
+                        _np = str(Path(it["path"]).with_name(nm))
+                    except Exception:
+                        _np = it.get("path")
+                    self._reanalyze_item(it, nm, _np)
+                if res.get("taskKey"):
+                    it["task_key"] = res.get("taskKey")
+                if res.get("local_path") and res.get("copied"):
+                    it["local_path"] = str(res.get("local_path"))
+                self._reload_item_claim(it)
+            else:  # urgent / rename / release / assign
+                new_name = res.get("new_name")
+                new_path = res.get("path")
+                if new_name:
+                    self._reanalyze_item(it, new_name, new_path)
+                if kind == "assign" and res.get("editor"):
+                    it["claimed_by"] = res.get("editor")
+                if kind == "release":
+                    it["claimed_by"] = ""
+                if res.get("taskKey"):
+                    it["task_key"] = res.get("taskKey")
+                self._reload_item_claim(it)
+            self.selected_keys = {k for k in self.selected_keys
+                                  if any(x.get("task_key") == k for x in self.items_all)}
+        except Exception:
+            # 本地更新若意外失败：退回后台刷新兜底
+            try:
+                QTimer.singleShot(0, self.refresh)
+            except Exception:
+                pass
+            return
+        if rebuild:
+            self._local_rebuild()
+
+    def _show_more(self):
+        """任务大厅：追加渲染下一页行。"""
+        try:
+            _cur = max(1, int(self._hall_limit or HALL_PAGE_SIZE))
+        except Exception:
+            _cur = HALL_PAGE_SIZE
+        self._hall_limit = _cur + HALL_PAGE_SIZE
+        self._fill()
+
+    def _update_more_bar(self, filtered_n, shown_n):
+        try:
+            if filtered_n > shown_n:
+                self.more_lbl.setText(
+                    f"已显示 {shown_n} / {filtered_n} 条（为避免卡顿分批加载，点右侧继续显示）")
+                self.more_bar.setVisible(True)
+            else:
+                self.more_bar.setVisible(False)
+        except Exception:
+            pass
+
+    def _assign_groups(self):
+        """『指派』菜单候选（v2.0.1）：按号主分组，每组 = 该号主 + 该号主名下的剪辑师。
+
+        返回 [(分组标题, [(姓名, 角色标签)])]；排除操作人自己（自己直接点『领取』即可）；
+        绑定多个号主的剪辑师在每个绑定的号主组里都会列出；未绑定号主的剪辑师归入
+        「未绑定号主」组；没有任何候选返回 []。
+        """
+        store = self.mw.store
+        try:
+            owners = [x for x in store.owner_names() if x]
+            eds = [x for x in store.editor_names() if x]
+        except Exception:
+            owners, eds = [], []
+        actor = (self.mw.current.get("name") or "").strip()
+        if actor in owners:
+            # 操作人自己的号主分组排最前（该号主名下剪辑师优先展示在此组）
+            owners = [actor] + [o for o in owners if o != actor]
+        groups = []
+        placed = set()          # 已归入某号主组的剪辑师
+        for ow in owners:
+            items = []
+            if ow != actor:
+                items.append((ow, "号主/剪辑师" if ow in eds else "号主"))
+            for ed in eds:
+                if ed == actor or ed == ow or ed in placed:
+                    continue
+                try:
+                    bound = [str(x).strip() for x in (store.editor_owners(ed) or [])]
+                except Exception:
+                    bound = []
+                if ow in bound:
+                    items.append((ed, "剪辑师"))
+                    placed.add(ed)
+            if items:
+                groups.append((f"号主：{ow}", items))
+        rest = [(ed, "剪辑师") for ed in eds if ed != actor and ed not in placed]
+        if rest:
+            groups.append(("未绑定号主", rest))
+        return groups
+
+    def _build_assign_menu(self, it):
+        """行内『指派』下拉菜单按钮：按号主分组列出号主与其名下剪辑师，均可被指派。"""
+        ab = self._small_btn("指派", "指派剪辑师或号主领取：改名为（对方）原名并登记领取；不复制到对方本地")
+        amenu = QMenu(ab)
+        groups = self._assign_groups()
+        if not groups:
+            a0 = amenu.addAction("（没有可指派的号主或剪辑师，请先到『设置』添加）")
+            a0.setEnabled(False)
+        else:
+            for gi, (title, items) in enumerate(groups):
+                if gi > 0:
+                    amenu.addSeparator()
+                hdr = amenu.addAction(title)
+                hdr.setEnabled(False)
+                for nm, role in items:
+                    act = amenu.addAction(f"指派给：{nm}（{role}）")
+                    act.triggered.connect(lambda _=False, x=it, e=nm: self._assign_to(x, e))
+        ab.setMenu(amenu)
+        return ab
 
     def _local_path_for(self, it):
         # 优先用扫描时一次性读入的领取记录缓存，避免每行都去共享盘读文件
@@ -2071,7 +2454,7 @@ class TaskHallTab(QWidget):
         self.progress.setValue(0)
         self.claim_lbl.setText("")
         self._end_cancel_token()
-        self.refresh()
+        self._patch_after(it, "copy", res)
         if res.get("cancelled"):
             Toast.info(self, "已中断复制",
                        f"已停止复制：{res.get('new_name') or it.get('name', '')}\n"
@@ -2100,7 +2483,7 @@ class TaskHallTab(QWidget):
             res = library.release_task(self.mw.store, it, actor, admin=bool(admin))
             Toast.info(self, "已放弃任务",
                        f"已恢复名称：{res['new_name']}\n其他人现在可以在任务大厅重新领取该任务。")
-            self.refresh()
+            self._patch_after(it, "release", res)
         except Exception as e:
             Toast.warn(self, "无法放弃", str(e))
 
@@ -2109,7 +2492,7 @@ class TaskHallTab(QWidget):
         try:
             res = library.move_task(self.mw.store, it, target_date, actor)
             Toast.info(self, "移动任务", res.get("message") or "已移动")
-            self.refresh()
+            self._patch_after(it, "move", res)
         except Exception as e:
             Toast.warn(self, "移动失败", str(e))
 
@@ -2146,7 +2529,7 @@ class TaskHallTab(QWidget):
             if res.get("renamed") and res.get("claimer"):
                 msg += f"\n当前识别领取人：{res['claimer']}"
             Toast.info(self, "已重命名", msg)
-            self.refresh()
+            self._patch_after(it, "rename", res)
         except Exception as e:
             Toast.warn(self, "重命名失败", str(e))
 
@@ -2160,7 +2543,7 @@ class TaskHallTab(QWidget):
                            f"任务名称：{res.get('new_name')}\n{tip}")
             else:
                 Toast.info(self, "无需修改", "该任务当前已是" + ("加急" if urgent else "普通") + "状态。")
-            self.refresh()
+            self._patch_after(it, "urgent", res)
         except Exception as e:
             Toast.warn(self, "加急失败" if urgent else "取消加急失败", str(e))
 
@@ -2180,17 +2563,17 @@ class TaskHallTab(QWidget):
             res = library.delete_task(self.mw.store, it, actor, soft=True)
             Toast.info(self, "已删除（移入回收站）",
                        f"任务：{it['name']}\n回收站位置：\n{res.get('recycled')}\n\n如误删，可在共享盘该位置手动移回原目录。")
-            self.refresh()
+            self._patch_after(it, "delete", res)
         except Exception as e:
             Toast.warn(self, "删除失败", str(e))
 
     def _assign_to(self, it, editor):
         actor = self.mw.current.get("name", "")
         ret = QMessageBox.question(
-            self, "确认指派剪辑师",
-            f"确认把任务指派给剪辑师「{editor}」领取？\n\n任务：{it['name']}\n\n"
+            self, "确认指派",
+            f"确认把任务指派给「{editor}」领取？\n\n任务：{it['name']}\n\n"
             f"将把共享盘名称改为「（{editor}）原名」，并登记为「{editor}」已领取。\n"
-            "号主电脑不会复制文件到剪辑师本地；该剪辑师打开任务大厅点『复制到本地』即可拉取素材。",
+            "不会复制文件到对方电脑；对方打开任务大厅点『复制到本地』即可拉取素材。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -2200,7 +2583,7 @@ class TaskHallTab(QWidget):
             res = library.assign_task(self.mw.store, it, editor, actor)
             Toast.info(self, "已指派",
                        f"已指派给「{editor}」：\n{res['new_name']}\n\n对方打开任务大厅即可看到『复制到本地』按钮。")
-            self.refresh()
+            self._patch_after(it, "assign", res)
         except Exception as e:
             Toast.warn(self, "指派失败", str(e))
 
@@ -2215,7 +2598,7 @@ class TaskHallTab(QWidget):
             res = library.repair_shortcut(shared, it, d, actor)
             Toast.info(self, "已修复快捷方式",
                        f"快捷方式：{res['name']}\n新目标：{res['target']}\n\n目标缺失状态已消除，可正常领取/复制。")
-            self.refresh()
+            self._patch_after(it, "repair", res)
         except Exception as e:
             Toast.warn(self, "修复失败", str(e))
 
@@ -2342,7 +2725,7 @@ class TaskHallTab(QWidget):
         self.progress.setValue(0)
         self.claim_lbl.setText("")
         self._end_cancel_token()
-        self.refresh()
+        self._patch_after(it, "claim", res)
         if res.get("cancelled"):
             Toast.info(self, "已领取，已中断复制",
                        f"已改名为：{res.get('new_name')}\n复制已中断，本地未完成的文件已清理（释放空间）。\n"
@@ -2861,7 +3244,7 @@ class FeedbackDialog(QDialog):
     @staticmethod
     def _save_clipboard_image(img):
         try:
-            d = Path(tempfile.gettempdir()) / "jishu_feedback_paste"
+            d = Path(tempfile.gettempdir()) / "frametally_feedback_paste"
             d.mkdir(parents=True, exist_ok=True)
             now_ts = time.time()
             try:
@@ -3335,7 +3718,12 @@ class HistoryCard(QFrame):
 
     def bind(self, *, source_text, version_text, group_text, tier_text, count_text,
              status_text, status_color, dur_text, time_text, oid_text,
-             tip_text="", tip_tooltip="", can_feedback=False, oid_tooltip=""):
+             tip_text="", tip_tooltip="", can_feedback=False, oid_tooltip="",
+             adjust_text="", adjust_tip=""):
+        # 复用旧卡片时先清掉上一次绑定的内容，避免重复叠加
+        self._clear_layout(self._g)
+        self._clear_layout(self._av)
+        self.oid_lbl = None
         g = self._g
         # 0) 来源 …… 版本
         g.addWidget(self._key("来源"), 0, 0)
@@ -3392,6 +3780,16 @@ class HistoryCard(QFrame):
         self.oid_lbl = ol
         g.addWidget(ol, 5, 1)
 
+        if adjust_text:
+            g.addWidget(self._key("调整"), 6, 0)
+            al = self._val(adjust_text, bold=True)
+            al.setStyleSheet("color:#b45309;font-weight:600;font-size:12px;")
+            al.setWordWrap(True)
+            al.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            if adjust_tip:
+                al.setToolTip(adjust_tip)
+            g.addWidget(al, 6, 1)
+
         if tip_text:
             lb = QLabel(tip_text)
             lb.setStyleSheet("color:#dc2626;font-size:11px;")
@@ -3419,6 +3817,24 @@ class HistoryCard(QFrame):
             row.addWidget(b_fb)
         row.addStretch(1)
         self._av.addLayout(row)
+
+    @staticmethod
+    def _clear_layout(lay):
+        """清空布局内所有子控件/子布局（卡片复用时重新绑定）。"""
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            else:
+                sub = it.layout()
+                if sub is not None:
+                    HistoryCard._clear_layout(sub)
+                    try:
+                        sub.deleteLater()
+                    except Exception:
+                        pass
 
     def set_thumb(self, pixmap):
         try:
@@ -3454,6 +3870,9 @@ class HistoryCardWall(QWidget):
         self.setObjectName("tabInner")
         self._thumb_cache = thumb_cache
         self._rows = []
+        self._all_rows = []
+        self._limit = HIST_CARD_PAGE_SIZE
+        self._ctx_ids = None
         self._cards = {}
         self._cols = 1
         self._card_w = HIST_CARD_W
@@ -3477,6 +3896,22 @@ class HistoryCardWall(QWidget):
         self.scroll.resized.connect(self._relayout)
         self.scroll.verticalScrollBar().valueChanged.connect(lambda *_: self._schedule_thumbs())
         outer.addWidget(self.scroll)
+        # 交付记录分批显示：首批 30 张，底部「显示更多」每次再加载 30 张
+        self.more_bar = QWidget()
+        _mb = QHBoxLayout(self.more_bar)
+        _mb.setContentsMargins(2, 4, 2, 2)
+        _mb.setSpacing(8)
+        self.more_lbl = QLabel("")
+        self.more_lbl.setObjectName("muted")
+        _mb.addWidget(self.more_lbl)
+        _mb.addStretch(1)
+        self.btn_more = QPushButton("显示更多")
+        self.btn_more.setObjectName("ghost")
+        self.btn_more.setToolTip(f"每次再多显示 {HIST_CARD_PAGE_SIZE} 张交付记录卡片")
+        self.btn_more.clicked.connect(self._show_more)
+        _mb.addWidget(self.btn_more)
+        self.more_bar.setVisible(False)
+        outer.addWidget(self.more_bar)
         try:
             thumb_cache.ready.connect(self._on_thumb_ready)
             thumb_cache.failed.connect(self._on_thumb_failed)
@@ -3486,7 +3921,17 @@ class HistoryCardWall(QWidget):
     # ---------------- 数据
 
     def set_rows(self, rows):
-        self._rows = list(rows or [])
+        all_rows = list(rows or [])
+        ids = tuple((o.get("orderId") or "") for o in all_rows)
+        if ids != self._ctx_ids:
+            self._ctx_ids = ids
+            self._limit = HIST_CARD_PAGE_SIZE
+        self._all_rows = all_rows
+        try:
+            _lim = max(1, int(self._limit or HIST_CARD_PAGE_SIZE))
+        except Exception:
+            _lim = HIST_CARD_PAGE_SIZE
+        self._rows = all_rows[:_lim]
         self._render()
 
     def card_count(self):
@@ -3497,23 +3942,38 @@ class HistoryCardWall(QWidget):
 
     def _render(self):
         grid = self.grid
+        old = self._cards
+        new_cards = {}
         try:
             self.area.setUpdatesEnabled(False)
+            # 先把所有卡片从网格摘下来（不销毁，等待复用判定）
             while grid.count():
-                it = grid.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.hide()
-                    w.setParent(None)
-                    w.deleteLater()
-            self._cards = {}
+                grid.takeAt(0)
             for o in self._rows:
-                card = self._make_card(o)
-                self._cards[o.get("orderId") or ""] = card
+                oid = o.get("orderId") or ""
+                if oid in new_cards:
+                    continue
+                card = old.pop(oid, None)
+                if card is None:
+                    card = self._make_card(o)
+                else:
+                    # 复用已有卡片：重新绑定内容（不重建 QWidget、不重新连信号）
+                    self._bind_card(card, o, fresh=False)
+                new_cards[oid] = card
+            # 不再出现的卡片才销毁
+            for card in old.values():
+                try:
+                    card.hide()
+                    card.setParent(None)
+                    card.deleteLater()
+                except Exception:
+                    pass
+            self._cards = new_cards
         finally:
             self.area.setUpdatesEnabled(True)
         self._relayout()
         self._schedule_thumbs()
+        self._update_more_bar()
 
     def _make_card(self, o):
         oid = o.get("orderId") or ""
@@ -3524,6 +3984,14 @@ class HistoryCardWall(QWidget):
             card.set_thumb_size(tw, max(150, int(round(tw * 16.0 / 9.0))))
         except Exception:
             pass
+        card.doubleClicked.connect(lambda _o: self.previewRequested.emit(_o))
+        card.reviseRequested.connect(lambda _o: self.reviseRequested.emit(_o))
+        card.feedbackRequested.connect(lambda _o: self.feedbackRequested.emit(_o))
+        self._bind_card(card, o, fresh=True)
+        return card
+
+    def _bind_card(self, card, o, fresh=False):
+        oid = o.get("orderId") or ""
         st_color = {"pending": C_ORANGE, "locked": C_GREEN, "returned": C_RED}.get(o.get("status"), C_GRAY)
         tm = (o.get("lockedAt") or o.get("submittedAt") or "")[:16].replace("T", " ")
         if len(tm) >= 16:
@@ -3555,6 +4023,15 @@ class HistoryCardWall(QWidget):
         oid_tip = (f"单号：{oid}\n成片：{vname}\n共享盘成片路径：{o.get('filePath') or '（无）'}\n"
                    + (f"备注：{o.get('note')}\n" if o.get("note") else "")
                    + "双击卡片可直接用系统播放器查看该成片")
+        _adj_txt, _adj_tip = count_adjust_display(o, owner_view=False)
+        if _adj_txt:
+            _rs = ""
+            for _a in reversed(o.get("adjustList") or []):
+                if isinstance(_a, dict) and abs(float(_a.get("delta") or 0)) > 1e-9 and _a.get("reason"):
+                    _rs = str(_a.get("reason"))
+                    break
+            if _rs:
+                _adj_txt += f"：{_rs[:24]}" + ("…" if len(_rs) > 24 else "")
         card.bind(
             source_text=i18n.tr("号主自剪") if o.get("source") == "owner_self" else i18n.tr("剪辑交付"),
             version_text=f"V{ver}",
@@ -3569,18 +4046,46 @@ class HistoryCardWall(QWidget):
             tip_text=tip_text, tip_tooltip=tip_tooltip,
             can_feedback=(bool(notes) or bool(imgs)),
             oid_tooltip=oid_tip,
+            adjust_text=_adj_txt,
+            adjust_tip=_adj_tip,
         )
-        card.doubleClicked.connect(lambda _o: self.previewRequested.emit(_o))
-        card.reviseRequested.connect(lambda _o: self.reviseRequested.emit(_o))
-        card.feedbackRequested.connect(lambda _o: self.feedbackRequested.emit(_o))
         p = str(o.get("filePath") or "")
+        key = ""
         if p:
-            card.thumb_path = p
             try:
-                card.thumb_key = self._thumb_cache.key_for(p)
+                key = self._thumb_cache.key_for(p)
             except Exception:
-                card.thumb_key = ""
-        return card
+                key = ""
+        if fresh or key != card.thumb_key:
+            card.thumb_path = p
+            card.thumb_key = key
+            card.thumb_done = False
+            try:
+                card.thumb.setPixmap(QPixmap())
+                card.thumb.setText("首帧加载中…" if key else "")
+            except Exception:
+                pass
+
+    def _show_more(self):
+        try:
+            cur = max(1, int(self._limit or HIST_CARD_PAGE_SIZE))
+        except Exception:
+            cur = HIST_CARD_PAGE_SIZE
+        self._limit = cur + HIST_CARD_PAGE_SIZE
+        self._rows = self._all_rows[:self._limit]
+        self._render()
+
+    def _update_more_bar(self):
+        try:
+            total = len(self._all_rows)
+            shown = len(self._rows)
+            if total > shown:
+                self.more_lbl.setText(f"已显示 {shown} / {total} 张（为避免卡顿分批加载，点右侧继续显示）")
+                self.more_bar.setVisible(True)
+            else:
+                self.more_bar.setVisible(False)
+        except Exception:
+            pass
 
     def _set_card_width(self, card, w):
         try:
@@ -3674,6 +4179,9 @@ class HistoryCardWall(QWidget):
                 continue
             self._thumb_pending.add(card.thumb_key)
             try:
+                self._thumb_cache.request(card.thumb_key, card.thumb_path,
+                                          high=bool(getattr(card, "_prio_high", False)))
+            except TypeError:
                 self._thumb_cache.request(card.thumb_key, card.thumb_path)
             except Exception:
                 self._thumb_pending.discard(card.thumb_key)
@@ -3755,7 +4263,8 @@ class DeliverTab(QWidget):
         h1 = QLabel("交付成片 · 号主自剪" if self.mode == "owner" else "交付成片")
         h1.setObjectName("pageTitle")
         sub = QLabel(
-            "拖入成片 → 自动读时长、折算条数 → 提交即锁定计条（来源：号主自剪）"
+            i18n.tr("拖入成片 → 自动读时长、折算条数 → 号主下拉可选任意号主（默认你自己）；"
+            "交付给自己直接锁定计条，交付给其他号主进入对方『待确认』由其确认后锁定（来源：号主自剪）")
             if self.mode == "owner" else
             "拖入成片 → 自动读时长、折算条数 → 提交给所选号主确认后锁定计条（号主下拉可选任意号主，默认你的号主）"
         )
@@ -3926,9 +4435,19 @@ class DeliverTab(QWidget):
         role, name = self._user()
         self.owner_combo.blockSignals(True)
         if self.mode == "owner":
+            # 号主自剪可选任意号主交付（默认自己）：交付给其他号主时进入对方「待确认」由其确认后锁定
+            owners = self.mw.store.owner_names()
+            cur = self.owner_combo.currentText()
             self.owner_combo.clear()
-            self.owner_combo.addItem(name)
-            self.owner_combo.setEnabled(False)
+            for o in owners:
+                self.owner_combo.addItem(o)
+            if cur in owners:
+                self.owner_combo.setCurrentText(cur)
+            elif name in owners:
+                self.owner_combo.setCurrentText(name)
+            elif owners:
+                self.owner_combo.setCurrentIndex(0)
+            self.owner_combo.setEnabled(True)
         else:
             # 剪辑师可选任意号主交片：全部列出，默认选自己所属的号主（editor_owners 第一个）
             owners = self.mw.store.owner_names()
@@ -4443,7 +4962,7 @@ class DeliverTab(QWidget):
     def _on_type_changed(self, idx):
         is_rev = idx == 1
         self._sync_rev_visibility()
-        self.owner_combo.setEnabled(not is_rev and self.mode != "owner")
+        self.owner_combo.setEnabled(not is_rev)
         if is_rev:
             self._reload_rev_combo()
         self._refresh_fb_panel()
@@ -4494,7 +5013,8 @@ class DeliverTab(QWidget):
                 if o["editor"] != name or o["source"] == "owner_self":
                     continue
             else:
-                if o["owner"] != name or o["source"] != "owner_self":
+                # 号主自剪按提交人（editor）取单：交付给其他号主的单仍留在自己的交付记录/返修下拉里
+                if (o.get("editor") or o.get("owner")) != name or o["source"] != "owner_self":
                     continue
             t = (o.get("lockedAt") or o.get("submittedAt") or "")[:16].replace("T", " ")
             vname = order_video_name(o) or "（未记录文件名）"
@@ -4697,8 +5217,8 @@ class DeliverTab(QWidget):
         self._orders_pending = False
         self._orders_ts = time.time()
         self.hist_hint.setText("正在读取交付记录…")
-        store = self.mw.store
-        w = FnWorker(lambda progress, msg: store.all_orders())
+        feed = self.mw._order_feed()
+        w = FnWorker(lambda progress, msg: feed.refresh())
         w.ok.connect(self._on_orders_loaded)
         w.fail.connect(self._on_orders_failed)
         self._orders_worker = w
@@ -4711,7 +5231,9 @@ class DeliverTab(QWidget):
             if self.mode == "editor":
                 mine = [o for o in orders if o["editor"] == name and o["source"] != "owner_self"]
             else:
-                mine = [o for o in orders if o["owner"] == name and o["source"] == "owner_self"]
+                # 号主自剪按提交人（editor）取单：交付给其他号主的单仍显示在自己的交付记录里
+                mine = [o for o in orders if (o.get("editor") or o.get("owner")) == name
+                        and o["source"] == "owner_self"]
             mine.sort(key=lambda o: (o.get("submittedAt") or ""), reverse=True)
             self.orders_cache = mine
             fp = tuple((
@@ -4882,7 +5404,7 @@ class DeliverTab(QWidget):
         if self.worker is not None and self.worker.isRunning():
             return
         if not self.rows:
-            Toast.warn(self, "还没有成片", "先把成片拖入上面的 " + " / ".join(billing.TIERS) + " 窗口。")
+            Toast.warn(self, "还没有成片", "先把成片拖入上面的高剪 / 中剪 / 普剪窗口。")
             return
         role, name = self._user()
         is_rev = self.type_combo.currentIndex() == 1
@@ -4990,13 +5512,18 @@ class DeliverTab(QWidget):
         self.status_lbl.setText(f"已提交 {len(orders)} 个成片")
         lines = []
         for o in orders:
-            extra = "已直接锁定" if o["source"] == "owner_self" else o["statusText"]
-            lines.append(f"{o['orderId']}\n   {order_group_name(o)} · {o['tier']} · {billing.fmt_duration(o['durationSec'])} → {billing.fmt_count(o['count'])} 条 · {extra}")
+            extra = "已直接锁定" if (o["source"] == "owner_self" and o.get("status") == "locked") else o["statusText"]
+            _ow = (f" · 交付号主：{o.get('owner')}" if (self.mode == "owner" and (o.get("owner") or "") != self._user()[1]) else "")
+            lines.append(f"{o['orderId']}\n   {order_group_name(o)} · {o['tier']} · {billing.fmt_duration(o['durationSec'])} → {billing.fmt_count(o['count'])} 条 · {extra}{_ow}")
         box = QMessageBox(self)
         box.setWindowTitle("提交成功")
-        box.setText("已提交：\n\n" + "\n".join(lines) +
-                    ("\n\n（号主确认后锁定计条；成片已存入共享盘成片目录）" if self.mode == "editor" else
-                     "\n\n（来源记为『号主自剪』，已锁定计条；可到『待确认』页拖到微信发送）"))
+        if self.mode == "editor":
+            footer = "\n\n（号主确认后锁定计条；成片已存入共享盘成片目录）"
+        elif any(o.get("status") == "pending" for o in orders):
+            footer = "\n\n（已提交给所选号主『待确认』：对方确认后锁定计条；来源记为『号主自剪』）"
+        else:
+            footer = "\n\n（来源记为『号主自剪』，已锁定计条；可到『待确认』页拖出成片发送）"
+        box.setText("已提交：\n\n" + "\n".join(lines) + footer)
         box.exec()
         self.rows = []
         self._refresh_file_table()
@@ -5093,6 +5620,120 @@ class CardScrollArea(QScrollArea):
             pass
 
 
+class CountAdjustDialog(QDialog):
+    """人工调条 / 修改次数判定窗口：修改满 3 次按规则建议 +1（满 4 次 +2、满 5 次 +3…），支持 ±1 纠错与「判定不加条」。"""
+
+    def __init__(self, parent, order, for_confirm=False):
+        super().__init__(parent)
+        self._o = order or {}
+        self._for_confirm = bool(for_confirm)
+        self.setWindowTitle("修改次数判定（确认前）" if for_confirm else "人工调条")
+        try:
+            self.setMinimumWidth(480)
+        except Exception:
+            pass
+        o = self._o
+        rev = int(o.get("reviseCount") or 0)
+        ver = int(o.get("version") or 1)
+        cur_count = float(o.get("count") or 0)
+        cur_adj = float(o.get("countAdjust") or 0)
+        base = round((cur_count - cur_adj) * 2.0) / 2.0
+        suggest = count_adjust_suggest(o)
+        self._rev = rev
+        self._suggest = suggest
+        self._res = {"delta": 0.0, "fault": "", "reason": "", "kind": "rule"}
+        lay = QVBoxLayout(self)
+        info = QLabel(
+            f"单号：{o.get('orderId') or ''}\n"
+            f"剪辑师：{o.get('editor') or ''}　档位：{o.get('tier') or ''}　"
+            f"时长：{billing.fmt_duration(o.get('durationSec') or 0)}\n"
+            f"规则折算：{billing.fmt_count(base)} 条　人工调整：{billing.fmt_count(cur_adj)} 条　"
+            f"当前合计：{billing.fmt_count(cur_count)} 条\n"
+            f"修改次数：{rev} 次（按版本 V{ver}，不含首次提交 V1）"
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        rule_lbl = QLabel("")
+        rule_lbl.setWordWrap(True)
+        if rev >= 3:
+            want_total = rev - 2
+            rule_lbl.setStyleSheet("color:#b45309;font-weight:600;")
+            if suggest > 0:
+                rule_lbl.setText(
+                    f"按规则：修改满 3 次 +1、满 4 次 +2、满 5 次 +3… → 当前应共 +{want_total} 条，"
+                    f"之前已按规则加过 {want_total - suggest} 条，本次可再判 +{suggest} 条（也可判不加条）。")
+            else:
+                rule_lbl.setText(
+                    f"按规则：修改 {rev} 次对应共 +{want_total} 条，已按规则判定过；如条数有误可用下方 ±1 纠错。")
+        else:
+            rule_lbl.setText("修改次数未满 3 次；如条数有误可用下方 ±1 纠错（不会记作按规则加条）。")
+        lay.addWidget(rule_lbl)
+        form = QFormLayout()
+        self.spin = QDoubleSpinBox()
+        self.spin.setRange(-50.0, 50.0)
+        self.spin.setSingleStep(1.0)
+        self.spin.setDecimals(1)
+        self.spin.setSuffix(" 条")
+        try:
+            self.spin.setValue(float(suggest) if suggest > 0 else 0.0)
+        except Exception:
+            pass
+        self.spin.setToolTip("正数=加条（如按规则 +1），负数=减条纠错，0=只记录判定（不加条/无需调整）")
+        form.addRow("本次调整", self.spin)
+        self.fault_cb = QComboBox()
+        for val, lab in (("client", "客户原因（如客户多次改稿）"), ("editor", "剪辑师原因（如剪辑失误返工）"),
+                         ("both", "双方原因"), ("other", "其他"), ("", "不填")):
+            self.fault_cb.addItem(lab, val)
+        try:
+            if suggest > 0:
+                self.fault_cb.setCurrentIndex(0)
+            elif rev >= 3:
+                self.fault_cb.setCurrentIndex(0)
+            else:
+                self.fault_cb.setCurrentIndex(3)
+        except Exception:
+            pass
+        form.addRow("原因判定（剪辑师可见）", self.fault_cb)
+        self.reason_edit = QPlainTextEdit()
+        self.reason_edit.setPlaceholderText("说明（剪辑师可见，例如：客户第 3 次改稿；条数算错纠错…）")
+        self.reason_edit.setMaximumHeight(72)
+        form.addRow("备注", self.reason_edit)
+        lay.addLayout(form)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        try:
+            btns.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+            btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        except Exception:
+            pass
+        btns.accepted.connect(self._on_ok)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _on_ok(self):
+        try:
+            d = round(float(self.spin.value()) * 2.0) / 2.0
+            if abs(d) < 0.5:
+                d = 0.0
+            if self._rev >= 3 and d == 0:
+                kind = "rule"
+            elif self._rev >= 3 and d > 0 and abs(d - float(self._suggest)) < 1e-9:
+                kind = "rule"
+            else:
+                kind = "correct"
+            self._res = {
+                "delta": d,
+                "fault": str(self.fault_cb.currentData() or ""),
+                "reason": (self.reason_edit.toPlainText() or "").strip()[:200],
+                "kind": kind,
+            }
+        except Exception:
+            pass
+        self.accept()
+
+    def result_data(self):
+        return dict(self._res)
+
+
 class OwnerConfirmCard(QFrame):
     """号主『待确认』页的单据卡片（竖屏成片优先：左侧 9:16 首帧，右侧信息，底部一排按钮）。
 
@@ -5108,6 +5749,7 @@ class OwnerConfirmCard(QFrame):
         self.setObjectName("orderCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setProperty("sel", False)
+        self.setProperty("flash", False)
         self.thumb_key = ""
         self.thumb_path = ""
         self.thumb_done = False
@@ -5179,7 +5821,8 @@ class OwnerConfirmCard(QFrame):
         return lb
 
     def bind(self, editor_text, version_widget, group_widget, tier_widget, count_text,
-             review_text, review_color, dur_text, time_text, action_widget):
+             review_text, review_color, dur_text, time_text, action_widget, time_tip="",
+             adjust_text="", adjust_tip=""):
         """把订单内容填进卡片（卡片一次性构建，不做复用）。"""
         g = self._g
         # 0) 剪辑师 …… 版本
@@ -5227,9 +5870,20 @@ class OwnerConfirmCard(QFrame):
         row4.addWidget(self._val_label(dur_text))
         tl = self._val_label(time_text)
         tl.setStyleSheet("color:#6b7f78;font-size:12px;")
+        if time_tip:
+            tl.setToolTip(time_tip)
         row4.addWidget(tl)
         row4.addStretch(1)
         g.addLayout(row4, 4, 1)
+
+        if adjust_text:
+            g.addWidget(self._key_label("调整"), 5, 0)
+            al = self._val_label(adjust_text, bold=True)
+            al.setStyleSheet("color:#b45309;font-weight:600;font-size:12px;")
+            al.setWordWrap(True)
+            if adjust_tip:
+                al.setToolTip(adjust_tip)
+            g.addWidget(al, 5, 1)
 
         if action_widget is not None:
             if isinstance(action_widget, CardActionBar):
@@ -5245,6 +5899,32 @@ class OwnerConfirmCard(QFrame):
                     self.actions_box.add_button(action_widget)
                 except Exception:
                     pass
+
+    def flash(self, ms=2600):
+        """操作后短暂高亮卡片（状态改变被重排时方便一眼找到）。"""
+        try:
+            self.setProperty("flash", True)
+            st = self.style()
+            if st is not None:
+                st.unpolish(self)
+                st.polish(self)
+            self.update()
+        except Exception:
+            pass
+        QTimer.singleShot(int(ms), self._unflash)
+
+    def _unflash(self):
+        try:
+            self.setProperty("flash", False)
+            st = self.style()
+            if st is not None:
+                st.unpolish(self)
+                st.polish(self)
+            self.update()
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
 
     # ---------------- 缩略图 / 选中态
 
@@ -5306,10 +5986,13 @@ class OwnerConfirmTab(QWidget):
         self._confirm_win = None
         self.orders_all = []
         self.row_oids = []
+        self._row_state = {}   # oid -> (status, is_rework)，用于判断局部更新是否仅改内容/是否改变排序分组
         self.worker = None
         self.detect_worker = None
         self.detect_queue = []
         self.detecting = set()
+        self._detect_cancel = None       # 当前检测的 threading.Event（中断检测用）
+        self._detect_skipped = set()     # (orderId, version) 用户主动中断过的，自动检测不再重复排队
         self.checked = set()
         self._ver_sel = {}   # 号主在『版本』列选择的查看版本（orderId -> 版本号；默认最新版）
         self._filling = False
@@ -5324,19 +6007,36 @@ class OwnerConfirmTab(QWidget):
         self._key_to_display = {}
         self._display_to_key = {}
         self._known_keys = set()
+        self._refresh_pending = False          # 刷新进行中又收到刷新请求：合并为完成后再刷一次
+        self._refresh_pending_auto = True
+        self._card_pos = {}                     # oid -> (row, col) 当前已放置的网格位置（增量布局用）
+        self._scan_worker = None                # 客群目录后台扫描（不阻塞订单/卡片刷新）
+        self._scan_timer = None
+        self._scan_pending = False
+        self._scan_req_owner = None
+        self._scan_force = False                # 手动刷新要求后台扫描完成后是否再补扫一次
         # --- 卡片墙（v1.8.0）
         self._cards = {}          # oid -> OwnerConfirmCard
         self._sel_oid = None      # 当前选中的卡片
         self._card_w = CARD_W     # 当前卡片宽度
         self._card_cols = 1       # 当前每行卡片数
+        self._grid_cols = 0       # 上次设置过列拉伸的列数（增量布局用）
         self._relayouting = False
+        self._card_limit = CONFIRM_CARD_PAGE_SIZE   # 卡片墙分批显示：首批/每次「显示更多」张数
+        self._card_ctx = None                       # 视图上下文（号主/筛选/剪辑师/管理员号主）：变了重置分页
+        self._cards_total = 0
+        # --- 新单自动确认（仅号主角色；只对开启后新来的单生效）
+        self._auto_confirm_worker = None
+        self._auto_confirm_queue = []
+        self._auto_confirm_seen = set()
+        self._auto_seen_ready = False
         if view_parent is not None:
             self._thumb_cache = view_parent._thumb_cache   # 同一份缩略图缓存，不重复解码
         else:
             self._thumb_cache = thumbs.ThumbCache(self)
         self._thumb_cards = {}    # 缩略图 key -> 卡片
         self._thumb_pending = set()
-        self._copy_busy = set()
+        self._copy_busy = set()   # 正在后台生成 .m4v/.mp4 副本的任务键（避免重复点击/界面卡顿）
         self._copy_workers = {}
         self._review_h = 0
         self._build()
@@ -5349,10 +6049,15 @@ class OwnerConfirmTab(QWidget):
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._auto_refresh)
             self.timer.start(60000)
+            self._scan_timer = QTimer(self)
+            self._scan_timer.setSingleShot(True)
+            self._scan_timer.setInterval(900)
+            self._scan_timer.timeout.connect(self._start_group_scan)
             # 首次数据加载延后到本页真正显示时（启动时不和任务大厅抢共享盘 I/O，也避免后台空跑检测）
             QTimer.singleShot(150, self._initial_refresh)
         else:
             self.timer = None
+            self._scan_timer = None
             self._first_shown = True
 
     def _initial_refresh(self):
@@ -5544,6 +6249,18 @@ class OwnerConfirmTab(QWidget):
         self.editor_combo.setToolTip("只看指定剪辑师提交的视频（与左侧状态筛选叠加，刷新后保留选择）")
         self.editor_combo.currentTextChanged.connect(lambda *_: self._fill())
         top.addWidget(self.editor_combo)
+        if self.mw.current.get("role") == "admin":
+            top.addWidget(QLabel("号主"))
+            self.admin_owner_combo = NoWheelComboBox()
+            self.admin_owner_combo.addItem("全部号主")
+            try:
+                for _o in self.mw.store.owner_names():
+                    self.admin_owner_combo.addItem(_o)
+            except Exception:
+                pass
+            self.admin_owner_combo.setToolTip("管理员视图：查看全部号主或指定号主的待确认卡片")
+            self.admin_owner_combo.currentTextChanged.connect(lambda *_: self._admin_owner_changed())
+            top.addWidget(self.admin_owner_combo)
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.clicked.connect(lambda _=False: self.refresh())
         top.addWidget(self.btn_refresh)
@@ -5571,9 +6288,6 @@ class OwnerConfirmTab(QWidget):
         self.detect_mode_combo.setCurrentIndex(1 if self._detect_mode() == "manual" else 0)
         self.detect_mode_combo.blockSignals(False)
         self.detect_mode_combo.currentIndexChanged.connect(self._on_detect_mode_changed)
-        if not self._detect_enabled():
-            self.detect_mode_combo.setEnabled(False)
-            self.detect_mode_combo.setToolTip("内容检测未开启：由管理员在『管理中心 → 全局设置』开启（开源版默认关闭）")
         det_row.addWidget(self.detect_mode_combo)
         self.detect_bar = QProgressBar()
         self.detect_bar.setMinimumWidth(150)
@@ -5584,9 +6298,39 @@ class OwnerConfirmTab(QWidget):
         self.detect_bar.setToolTip("待确认成片检测进度（当前视频已检测帧数 / 总帧数）")
         self.detect_bar.setVisible(False)
         det_row.addWidget(self.detect_bar)
+        self.btn_cancel_detect = QPushButton("中断检测")
+        self.btn_cancel_detect.setObjectName("opDanger")
+        self.btn_cancel_detect.setToolTip(
+            "立即停止当前正在检测的成片，并清空后面还在排队的检测任务；\n"
+            "被中断的单不写入不完整的检测结果（强制重检中断时保留上一次完整结果）。")
+        self.btn_cancel_detect.setVisible(False)
+        self.btn_cancel_detect.clicked.connect(self._cancel_detect)
+        det_row.addWidget(self.btn_cancel_detect)
         det_row.addStretch(1)
+        self.chk_auto_confirm = None
+        self.chk_auto_skip3 = None
+        self.auto_lbl = None
+        if self._view_parent is None and self.mw.current.get("role") == "owner":
+            self.chk_auto_confirm = QCheckBox("新单自动确认")
+            self.chk_auto_confirm.setToolTip(
+                "开启后：之后新来的成片会自动确认锁定（操作人记为「自动确认（号主名）」）；\n"
+                "开启前已存在的待确认单不自动处理；随时可取消勾选关闭。")
+            self.chk_auto_confirm.toggled.connect(self._on_auto_confirm_toggled)
+            det_row.addWidget(self.chk_auto_confirm)
+            self.chk_auto_skip3 = QCheckBox("修改≥3次不自动确认")
+            self.chk_auto_skip3.setChecked(True)
+            self.chk_auto_skip3.setToolTip("修改次数（版本 V2/V3/V4…）≥3 的单不自动确认，留给号主人工判断是否按规则加条")
+            self.chk_auto_skip3.toggled.connect(self._on_auto_skip3_toggled)
+            det_row.addWidget(self.chk_auto_skip3)
+            self.auto_lbl = QLabel("")
+            self.auto_lbl.setStyleSheet("color:#b45309;font-weight:600;")
+            det_row.addWidget(self.auto_lbl)
         if self._view_parent is None:
             hl.addLayout(det_row)
+        try:
+            self._load_auto_confirm_ui()
+        except Exception:
+            pass
 
         info_row = QHBoxLayout()
         self.info_lbl = QLabel("")
@@ -5615,6 +6359,23 @@ class OwnerConfirmTab(QWidget):
         self.scroll.resized.connect(self._relayout)
         self.scroll.verticalScrollBar().valueChanged.connect(lambda *_: self._schedule_thumbs())
         outer.addWidget(self.scroll, 1)
+
+        # 待确认卡片分批显示：首批 30 张，底部「显示更多」每次再加载 30 张
+        self.cards_more_bar = QWidget()
+        _mb = QHBoxLayout(self.cards_more_bar)
+        _mb.setContentsMargins(10, 2, 10, 4)
+        _mb.setSpacing(8)
+        self.cards_more_lbl = QLabel("")
+        self.cards_more_lbl.setObjectName("muted")
+        _mb.addWidget(self.cards_more_lbl)
+        _mb.addStretch(1)
+        self.btn_cards_more = QPushButton("显示更多")
+        self.btn_cards_more.setObjectName("ghost")
+        self.btn_cards_more.setToolTip(f"每次再多显示 {CONFIRM_CARD_PAGE_SIZE} 张卡片（一次渲染太多卡片会拖慢界面）")
+        self.btn_cards_more.clicked.connect(self._show_more_cards)
+        _mb.addWidget(self.btn_cards_more)
+        self.cards_more_bar.setVisible(False)
+        outer.addWidget(self.cards_more_bar)
 
         # ---------- 上下拖动边界（无横线，交互同任务大厅拖动列宽）：拖动调整下方「审核结果」区高度
         self.v_edge = VDragEdge(lambda: self.bottom_panel.height(), invert=True, parent=self)
@@ -5665,9 +6426,17 @@ class OwnerConfirmTab(QWidget):
     # ---------------- load
 
     def _attach_thumb_keys(self, orders):
-        """后台线程预计算每单首帧缩略图缓存键（含共享盘文件 stat），避免界面线程逐单 stat 卡顿。"""
+        """后台线程预计算每单首帧缩略图缓存键（含共享盘文件 stat），避免界面线程逐单 stat 卡顿。
+
+        只预算当前号主自己的订单（管理员视图为全部号主）：其他号主的订单不会在本页显示，
+        没必要为它们的成片在共享盘上逐个 stat（号主端订单多时能省掉大量网络往返）。
+        """
+        is_admin = self._is_admin()
+        owner = "" if is_admin else self._owner()
         for o in (orders or []):
             try:
+                if not is_admin and o.get("owner") != owner:
+                    continue
                 fp = o.get("filePath") or ""
                 if fp and o.get("_thumb_key_path") != fp:
                     o["_thumb_key"] = thumbs.ThumbCache.key_for(fp)
@@ -5686,56 +6455,32 @@ class OwnerConfirmTab(QWidget):
             self.sync_from(p)
             return
         if self.worker is not None and self.worker.isRunning():
+            # 刷新进行中又来请求：不丢刷新，合并为当前完成后补刷一次
+            if self._refresh_pending:
+                self._refresh_pending_auto = self._refresh_pending_auto and bool(auto)
+            else:
+                self._refresh_pending_auto = bool(auto)
+            self._refresh_pending = True
             return
+        self._refresh_pending = False
+        self._refresh_pending_auto = True
         self.btn_refresh.setEnabled(False)
         self.info_lbl.setText("正在读取交付记录…")
         store = self.mw.store
-        owner = self._owner()
+        want_auto = bool(auto)
 
-        if auto:
-            # P2：定时/切回页面自动刷新走 OrderFeed 增量（只重读变化订单），并复用 5 分钟内的客群扫描结果
-            feed = self.mw._order_feed()
-            reuse_scan = bool(self._scan_rows) and (time.time() - float(self._scan_ts or 0.0) < 300.0)
-            cached_groups = dict(self.groups_map or {})
-            cached_scan = list(self._scan_rows or [])
-            cached_scan_all = list(self._scan_all_rows or [])
+        # 自动/手动都走 OrderFeed 增量（只重读变化的订单）；客群目录扫描在独立后台线程
+        feed = self.mw._order_feed()
 
-            def job(progress, msg):
-                orders = self._attach_thumb_keys(feed.refresh())
-                if reuse_scan:
-                    return {"orders": orders, "groups": cached_groups, "scan": cached_scan,
-                            "scan_all": cached_scan_all, "_scanned": False, "_auto": True}
-                try:
-                    groups = store.load_groups().get("groups", {})
-                except Exception:
-                    groups = {}
-                try:
-                    scan = library.scan_groups(store, owner=owner)
-                except Exception:
-                    scan = []
-                try:
-                    scan_all = library.scan_groups(store, owner=owner, keep_all=True)
-                except Exception:
-                    scan_all = []
-                return {"orders": orders, "groups": groups, "scan": scan, "scan_all": scan_all,
-                        "_scanned": True, "_auto": True}
-        else:
-            def job(progress, msg):
-                orders = self._attach_thumb_keys(store.all_orders())
-                try:
-                    groups = store.load_groups().get("groups", {})
-                except Exception:
-                    groups = {}
-                try:
-                    scan = library.scan_groups(store, owner=owner)
-                except Exception:
-                    scan = []
-                try:
-                    scan_all = library.scan_groups(store, owner=owner, keep_all=True)
-                except Exception:
-                    scan_all = []
-                return {"orders": orders, "groups": groups, "scan": scan, "scan_all": scan_all,
-                        "_scanned": True}
+        def job(progress, msg):
+            # 手动刷新也走增量：OrderFeed 按订单目录 mtime 只重读变化的单（新增/状态变更），
+            # 周期性全量对账由 OrderFeed 内部兜底；不再每次点刷新都把共享盘所有订单 JSON 全读一遍。
+            orders = self._attach_thumb_keys(feed.refresh())
+            try:
+                groups = store.load_groups().get("groups", {})
+            except Exception:
+                groups = {}
+            return {"orders": orders, "groups": groups, "_auto": want_auto}
 
         self.worker = FnWorker(job)
         self.worker.ok.connect(self._on_orders)
@@ -5746,17 +6491,28 @@ class OwnerConfirmTab(QWidget):
         self.btn_refresh.setEnabled(True)
         self.info_lbl.setText("读取失败")
         Toast.warn(self, "读取交付记录失败", err)
+        QTimer.singleShot(0, self._flush_pending_refresh)
 
     def _on_orders(self, payload):
         self.btn_refresh.setEnabled(True)
-        owner = self._owner()
+        is_admin = self._is_admin()
+        owner = "" if is_admin else self._owner()
+        is_auto = True
         if isinstance(payload, dict):
             orders = payload.get("orders") or []
-            self.groups_map = payload.get("groups") or {}
-            self._scan_rows = payload.get("scan") or []
-            self._scan_all_rows = payload.get("scan_all") or []
-            if payload.get("_scanned", True):
-                self._scan_ts = time.time()
+            if "groups" in payload:
+                self.groups_map = payload.get("groups") or {}
+            else:
+                try:
+                    self.groups_map = self.mw.store.load_groups().get("groups", {})
+                except Exception:
+                    self.groups_map = {}
+            if "scan" in payload:
+                self._scan_rows = payload.get("scan") or []
+                self._scan_all_rows = payload.get("scan_all") or []
+                if payload.get("_scanned", True):
+                    self._scan_ts = time.time()
+            is_auto = bool(payload.get("_auto", True))
         else:
             orders = payload or []
             try:
@@ -5765,21 +6521,35 @@ class OwnerConfirmTab(QWidget):
                 self.groups_map = {}
             self._scan_rows = []
             self._scan_all_rows = []
-        self.orders_all = [o for o in orders if o["owner"] == owner]
-        self._build_group_candidates(owner)
+            is_auto = False
+        self.orders_all = list(orders) if is_admin else [o for o in orders if o["owner"] == owner]
+        self._sync_group_candidates(owner)
         self._refresh_editor_filter()
         pending_ids = {o["orderId"] for o in self.orders_all if o["status"] == "pending"}
         self.checked &= pending_ids
         self._last_loaded_ts = time.time()
         self._fill(force=False)
         self._enqueue_missing()
+        try:
+            self._maybe_auto_confirm(self.orders_all)
+        except Exception:
+            pass
+        # 客群目录扫描放后台：手动刷新也不强制全盘重扫，5 分钟内复用上次结果；过期才立即补扫
+        try:
+            _scan_ts = float(self._scan_ts or 0.0)
+            stale = (_scan_ts <= 0.0) or ((time.time() - _scan_ts) >= 300.0)
+            if stale:
+                self._schedule_group_scan(immediate=(not is_auto) or (_scan_ts <= 0.0), force=False)
+        except Exception:
+            pass
+        QTimer.singleShot(0, self._flush_pending_refresh)
 
     @staticmethod
     def _editor_display(o):
         return (o.get("editor") or "") + ("（自剪）" if o.get("source") == "owner_self" else "")
 
     def _refresh_editor_filter(self):
-        """按当前号主订单动态生成剪辑师下拉项（保留已选中的剪辑师）。"""
+        """按当前号主订单动态生成剪辑师下拉项（保留已选中的剪辑师；名单没变时不重建下拉）。"""
         cb = getattr(self, "editor_combo", None)
         if cb is None:
             return
@@ -5792,11 +6562,16 @@ class OwnerConfirmTab(QWidget):
                 seen.add(lab)
                 names.append(lab)
         names.sort()
+        target = ["全部剪辑师"] + names
+        try:
+            if [cb.itemText(i) for i in range(cb.count())] == target:
+                return
+        except Exception:
+            pass
         cb.blockSignals(True)
         try:
             cb.clear()
-            cb.addItem("全部剪辑师")
-            for n in names:
+            for n in target:
                 cb.addItem(n)
             idx = cb.findText(cur)
             cb.setCurrentIndex(idx if idx >= 0 else 0)
@@ -5854,10 +6629,16 @@ class OwnerConfirmTab(QWidget):
             ed = (cb.currentText() or "").strip()
         if ed and ed != "全部剪辑师":
             out = [o for o in out if self._editor_display(o).strip() == ed]
-        rank = {"pending": 0, "locked": 1, "returned": 2}
-        # 排序：待确认在前（返修重交的新单提交时间最新，自然排最上面），同状态按「剪辑师提交时间」倒序
-        out.sort(key=lambda o: (self._submit_ts(o), str(o.get("orderId") or "")), reverse=True)
-        out.sort(key=lambda o: rank.get(o["status"], 3))  # 稳定排序：只按状态分组，不再打乱时间倒序
+        if self._is_admin():
+            _asel = self._admin_owner_sel()
+            if _asel and _asel != "全部号主":
+                out = [o for o in out if (o.get("owner") or "") == _asel]
+        # 排序规则（v1.9.3）：
+        #   分组：待确认 → 已退回 → 已锁定
+        #   待确认内：返修重交（order_rework_resubmitted）固定排普通新单前面，组内按最新提交时间倒序
+        #   已退回：按退回时间倒序；已锁定：按锁定时间倒序（卡片上显示的时间与排序时间一致）
+        out.sort(key=lambda o: (self._status_time(o), str(o.get("orderId") or "")), reverse=True)
+        out.sort(key=self._group_rank)
         return out
 
     @staticmethod
@@ -6086,6 +6867,10 @@ class OwnerConfirmTab(QWidget):
             self._reset_tier_combo(combo, o)
             return
         try:
+            self.mw.store.load_count_rules()
+        except Exception:
+            pass
+        try:
             new_count = billing.count_for_rule(
                 new_tier, float(o.get("durationSec") or 0),
                 self.mw.store.group_count_rule(o.get("groupKey") or ""))
@@ -6097,7 +6882,7 @@ class OwnerConfirmTab(QWidget):
                 f"单号：{oid}\n该单已锁定。\n\n"
                 f"档位：{o['tier']} → {new_tier}\n"
                 f"条数：{billing.fmt_count(o['count'])} 条 → {billing.fmt_count(new_count) if new_count is not None else '按新档位重算'} 条\n\n"
-                "修改后成片文件名、台账和统计表会按新档位同步重算（仍需重新发微信请用行内复制按钮）。确认修改吗？",
+                "修改后成片文件名、台账和统计表会按新档位同步重算（仍需重新复制发送请用行内按钮）。确认修改吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if ret != QMessageBox.StandardButton.Yes:
@@ -6105,7 +6890,7 @@ class OwnerConfirmTab(QWidget):
                 return
         old_tier, old_count = o["tier"], o["count"]
         try:
-            st = self.mw.store.change_tier(oid, new_tier, by=self._owner())
+            st = self.mw.store.change_tier(oid, new_tier, by=self._actor(o))
         except Exception as e:
             Toast.warn(self, "改档失败", str(e))
             self._reset_tier_combo(combo, o)
@@ -6160,6 +6945,13 @@ class OwnerConfirmTab(QWidget):
             vrec = next((v for v in (o.get("versions") or [])
                          if int(v.get("version") or 0) == ver), None)
             rel = (vrec or {}).get("storedRel") or ""
+            if not rel and (vrec or {}).get("_lazy"):
+                # 列表里旧版本只是占位：切旧版查看/复制时才按需读该版本文件
+                try:
+                    vr = self.mw.store.load_version_record(o.get("orderId"), ver)
+                    rel = (vr or {}).get("storedRel") or ""
+                except Exception:
+                    rel = ""
             if rel:
                 try:
                     return str(self.mw.store.root / rel)
@@ -6248,13 +7040,626 @@ class OwnerConfirmTab(QWidget):
                 style="QPushButton{background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;border-radius:6px;"
                       "padding:3px 5px;font-size:11px;font-weight:600;min-height:22px;}"
                       "QPushButton:hover{background:#ffedd5;}"))
-            if self._detect_enabled():
-                specs.append(dict(
-                    text="重新检测" if _after else "检测", obj="opBtn",
-                    tip=("重新检测这一单：强制重跑二维码 / 手机号 / 车牌检测并覆盖结果" if _after
-                         else "检测这一单：重跑二维码 / 手机号 / 车牌检测（已检测则覆盖结果）"),
-                    cb=lambda _oid=oid: self._redetect_order(_oid)))
+        if o["status"] in ("pending", "locked"):
+            specs.append(dict(
+                text="调条", obj="opBtn",
+                tip="人工调条：修改满 3 次可判定 +1（满4次+2、满5次+3…），也可 ±1 纠错；原因与备注剪辑师可见、全程留痕",
+                cb=lambda _oid=oid: self._adjust_order(_oid)))
+        specs.append(dict(
+            text="删除记录", obj="opDanger",
+            tip="软删除这条交付记录：订单目录和成片移到共享盘 _系统\\_回收站\\orders\\（可手动恢复）；列表与统计立即不再计入",
+            cb=lambda _oid=oid: self._delete_order_by_id(_oid)))
+        # 检测 / 重新检测（卡片内最后一颗，仅「手动检测」模式显示）：待确认『检测』，已锁定 / 已退回『重新检测』
+        if self._detect_enabled():
+            _after = o.get("status") != "pending"
+            specs.append(dict(
+                text="重新检测" if _after else "检测", obj="opBtn",
+                tip=("重新检测这一单：强制重跑二维码 / 手机号 / 车牌检测并覆盖结果" if _after
+                     else "检测这一单：重跑二维码 / 手机号 / 车牌检测（已检测则覆盖结果）"),
+                cb=lambda _oid=oid: self._redetect_order(_oid)))
         return specs
+
+    def _is_admin(self):
+        return self.mw.current.get("role") == "admin"
+
+    def _actor(self, o=None):
+        """操作日志/事件写入的操作人：管理员统一记为「管理员」（可跨号主操作）。"""
+        if self._is_admin():
+            return "管理员"
+        return self._owner()
+
+    def _order_owner(self, o=None):
+        """订单归属号主（按号主区分的数据用）。"""
+        if self._is_admin():
+            return (o or {}).get("owner") or ""
+        return self._owner()
+
+    def _admin_owner_sel(self):
+        cb = getattr(self, "admin_owner_combo", None)
+        if cb is None:
+            return "全部号主"
+        return (cb.currentText() or "").strip() or "全部号主"
+
+    def _admin_owner_changed(self):
+        self.selected_keys.clear() if hasattr(self, "selected_keys") else None
+        self._sel_oid = None
+        try:
+            self._fill(force=True)
+        except Exception:
+            pass
+
+    def _flush_pending_refresh(self):
+        """刷新进行中又收到了刷新请求：等当前后台线程真正结束再补刷一次（合并多次请求）。"""
+        if not self._refresh_pending:
+            return
+        w = self.worker
+        if w is not None:
+            try:
+                if w.isRunning():
+                    QTimer.singleShot(25, self._flush_pending_refresh)
+                    return
+            except RuntimeError:
+                pass
+        auto = self._refresh_pending_auto
+        self._refresh_pending = False
+        self._refresh_pending_auto = True
+        try:
+            self.refresh(auto=auto)
+        except RuntimeError:
+            pass
+
+    def _schedule_group_scan(self, immediate=False, force=False):
+        """安排客群目录后台扫描（900ms 防抖；不阻塞订单读取与卡片显示）。"""
+        if self._view_parent is not None or self._scan_timer is None:
+            return
+        if force:
+            self._scan_force = True
+        try:
+            self._scan_timer.start(0 if immediate else 900)
+        except RuntimeError:
+            pass
+
+    def _start_group_scan(self):
+        """后台线程扫描共享盘客群目录（独立于订单刷新，扫完只更新下拉候选，不重建卡片）。"""
+        if self._view_parent is not None:
+            return
+        force = bool(getattr(self, "_scan_force", False))
+        self._scan_force = False
+        w = self._scan_worker
+        if w is not None:
+            try:
+                if w.isRunning():
+                    if force:
+                        self._scan_pending = True
+                    return
+            except RuntimeError:
+                self._scan_worker = None
+        owner = "" if self._is_admin() else self._owner()
+        store = self.mw.store
+
+        def job(progress, msg):
+            try:
+                groups = store.load_groups().get("groups", {})
+            except Exception:
+                groups = {}
+            try:
+                scan = library.scan_groups(store, owner=owner)
+            except Exception:
+                scan = []
+            try:
+                scan_all = library.scan_groups(store, owner=owner, keep_all=True)
+            except Exception:
+                scan_all = []
+            return {"owner": owner, "groups": groups, "scan": scan, "scan_all": scan_all}
+
+        try:
+            w = FnWorker(job)
+            w.ok.connect(self._on_group_scan_done)
+            w.fail.connect(self._on_group_scan_fail)
+            w.finished.connect(lambda ww=w: self._on_group_scan_finished(ww))
+            self._scan_worker = w
+            self._scan_pending = False
+            w.start()
+        except Exception:
+            self._scan_worker = None
+            self._scan_pending = False
+
+    def _on_group_scan_finished(self, w):
+        if self._scan_worker is w:
+            self._scan_worker = None
+        if self._scan_pending:
+            self._scan_pending = False
+            self._schedule_group_scan(immediate=True, force=True)
+
+    def _on_group_scan_done(self, payload):
+        try:
+            p = payload or {}
+            cur_owner = "" if self._is_admin() else self._owner()
+            if (p.get("owner") or "") != cur_owner:
+                # 扫描期间切换了号主/身份：丢弃旧结果，重新扫当前号主
+                self._schedule_group_scan(immediate=True, force=True)
+                return
+            self._scan_ts = time.time()
+            if "groups" in p:
+                self.groups_map = p.get("groups") or {}
+            self._scan_rows = p.get("scan") or []
+            self._scan_all_rows = p.get("scan_all") or []
+            self._sync_group_candidates(cur_owner)
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
+
+    def _on_group_scan_fail(self, err):
+        # 后台扫描失败保留旧候选，不弹窗打扰；记一次时间避免反复重扫
+        self._scan_ts = time.time()
+
+    def _sync_group_candidates(self, owner):
+        """重建客群候选；候选集合变化时才刷新已建卡片上的客群下拉（不重建卡片）。"""
+        old = (tuple(self._cand_pairs), tuple(sorted(self._key_to_display.items())),
+               tuple(sorted(self._display_to_key.items())), tuple(sorted(self._known_keys)))
+        self._build_group_candidates(owner)
+        new = (tuple(self._cand_pairs), tuple(sorted(self._key_to_display.items())),
+               tuple(sorted(self._display_to_key.items())), tuple(sorted(self._known_keys)))
+        if new != old:
+            self._refresh_card_group_combos()
+
+    def _refresh_card_group_combos(self):
+        """候选客群变化后就地更新卡片上的客群下拉项（保留当前选中文本，不重建卡片）。"""
+        for oid, card in list((self._cards or {}).items()):
+            cb = getattr(card, "_group_cb", None)
+            if cb is None:
+                continue
+            try:
+                o = self._order_by_id(oid)
+                cur = (order_group_name(o) if o else "") or (cb.currentText() or "").strip()
+                cur_key = (o or {}).get("groupKey") or ""
+                cb.blockSignals(True)
+                try:
+                    cb.clear()
+                    for k, n in self._cand_pairs:
+                        cb.addItem(n, k)
+                    if cur and cb.findText(cur) < 0 and cur_key:
+                        cb.addItem(cur, cur_key)
+                    idx = cb.findText(cur)
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
+                    else:
+                        cb.setEditText(cur)
+                    try:
+                        cb.lineEdit().setCursorPosition(0)
+                    except Exception:
+                        pass
+                    try:
+                        cb.setToolTip("客户群：" + cur + "\n可直接下拉选择该号主已有客群，也可手动输入新客群名后回车修改")
+                    except Exception:
+                        pass
+                finally:
+                    cb.blockSignals(False)
+            except RuntimeError:
+                continue
+            except Exception:
+                continue
+
+    def _ac_entry(self):
+        cfg = self.mw.cfg
+        d = cfg.get("auto_confirm")
+        if not isinstance(d, dict):
+            d = {}
+            cfg["auto_confirm"] = d
+        owner = self._owner()
+        ent = d.get(owner)
+        if not isinstance(ent, dict):
+            ent = {"on": False, "skip_rev3": True}
+            d[owner] = ent
+        return ent
+
+    def _auto_confirm_enabled(self):
+        try:
+            if self._is_admin() or self._view_parent is not None:
+                return False
+            return bool(self._ac_entry().get("on"))
+        except Exception:
+            return False
+
+    def _load_auto_confirm_ui(self):
+        if getattr(self, "chk_auto_confirm", None) is None:
+            return
+        try:
+            ent = self._ac_entry()
+        except Exception:
+            ent = {"on": False, "skip_rev3": True}
+        self.chk_auto_confirm.blockSignals(True)
+        self.chk_auto_confirm.setChecked(bool(ent.get("on")))
+        self.chk_auto_confirm.blockSignals(False)
+        self.chk_auto_skip3.blockSignals(True)
+        self.chk_auto_skip3.setChecked(bool(ent.get("skip_rev3", True)))
+        self.chk_auto_skip3.blockSignals(False)
+        self._update_auto_confirm_lbl()
+
+    def _update_auto_confirm_lbl(self):
+        try:
+            if self.auto_lbl is None:
+                return
+            on = self._auto_confirm_enabled()
+            skip = bool(self._ac_entry().get("skip_rev3", True))
+            self.auto_lbl.setText(("● 自动确认已开启" + ("（修改≥3次不自动）" if skip else "")) if on else "")
+            self.auto_lbl.setVisible(on)
+        except Exception:
+            pass
+
+    def _on_auto_confirm_toggled(self, checked):
+        try:
+            ent = self._ac_entry()
+            ent["on"] = bool(checked)
+            try:
+                appcfg.save_config(self.mw.cfg)
+            except Exception:
+                pass
+            if checked:
+                # 只对开启之后新来的单生效：把当前已有的待确认单记入“已见”
+                self._auto_seen_ready = True
+                self._auto_confirm_seen = {o.get("orderId") for o in (self.orders_all or [])
+                                           if o.get("status") == "pending"}
+                Toast.info(self, "新单自动确认已开启",
+                           "之后新来的成片会自动确认锁定（操作人记为「自动确认（%s）」）；\n"
+                           "开启前已存在的待确认单不会自动处理，随时可取消勾选关闭。" % self._owner())
+            else:
+                Toast.info(self, "新单自动确认已关闭", "新来的成片需要手动点『确认』。")
+            self._update_auto_confirm_lbl()
+        except Exception:
+            pass
+
+    def _on_auto_skip3_toggled(self, checked):
+        try:
+            ent = self._ac_entry()
+            ent["skip_rev3"] = bool(checked)
+            try:
+                appcfg.save_config(self.mw.cfg)
+            except Exception:
+                pass
+            self._update_auto_confirm_lbl()
+        except Exception:
+            pass
+
+    def _maybe_auto_confirm(self, orders):
+        """刷新拿到全部订单时：只自动确认开启之后新来的 pending 单（首次加载只记基线）。"""
+        try:
+            if not self._auto_confirm_enabled():
+                return
+            pend = self._filter_auto_confirmable(orders)
+            if not self._auto_seen_ready:
+                self._auto_seen_ready = True
+                self._auto_confirm_seen = {o.get("orderId") for o in pend}
+                return
+            seen = self._auto_confirm_seen
+            cands = []
+            for o in pend:
+                oid = o.get("orderId") or ""
+                if not oid or oid in seen:
+                    continue
+                seen.add(oid)
+                cands.append(o)
+            if not cands:
+                return
+            self._auto_confirm_queue.extend(cands)
+            self._pump_auto_confirm()
+        except Exception:
+            pass
+
+    def process_new_orders(self, new_orders):
+        """通知轮询明确识别到的新单（不限当前页是否可见）：直接进入自动确认队列。"""
+        try:
+            if not self._auto_confirm_enabled():
+                return
+            cands = self._filter_auto_confirmable(new_orders)
+            if not cands:
+                return
+            seen = self._auto_confirm_seen
+            for o in cands:
+                oid = o.get("orderId") or ""
+                if oid and oid not in seen:
+                    seen.add(oid)
+                    self._auto_confirm_queue.append(o)
+            if self._auto_confirm_queue:
+                self._pump_auto_confirm()
+        except Exception:
+            pass
+
+    def _filter_auto_confirmable(self, orders):
+        owner = self._owner()
+        try:
+            skip3 = bool(self._ac_entry().get("skip_rev3", True))
+        except Exception:
+            skip3 = True
+        out = []
+        for o in (orders or []):
+            try:
+                if not isinstance(o, dict):
+                    continue
+                if o.get("owner") != owner or o.get("status") != "pending":
+                    continue
+                if skip3 and int(o.get("reviseCount") or 0) >= 3:
+                    continue
+                if not o.get("orderId"):
+                    continue
+                out.append(o)
+            except Exception:
+                continue
+        return out
+
+    def _pump_auto_confirm(self):
+        try:
+            w = getattr(self, "_auto_confirm_worker", None)
+            if w is not None:
+                try:
+                    if w.isRunning():
+                        return
+                except RuntimeError:
+                    self._auto_confirm_worker = None
+            q = list(self._auto_confirm_queue or [])
+            if not q:
+                return
+            self._auto_confirm_queue = []
+            owner = self._owner()
+            by = f"自动确认（{owner}）"
+            store = self.mw.store
+            oids = [o.get("orderId") for o in q if o.get("orderId")]
+
+            def job(progress, msg):
+                updated = []
+                errs = []
+                for oid in oids:
+                    try:
+                        updated.append(store.confirm_order(oid, by=by))
+                    except Exception as e:
+                        errs.append(f"{oid}：{e}")
+                return {"updated": updated, "errs": errs}
+
+            w = FnWorker(job)
+            w.ok.connect(self._on_auto_confirm_done)
+            w.fail.connect(self._on_auto_confirm_fail)
+            w.finished.connect(lambda ww=w: self._on_auto_confirm_finished(ww))
+            self._auto_confirm_worker = w
+            w.start()
+        except Exception:
+            pass
+
+    def _on_auto_confirm_finished(self, w):
+        if getattr(self, "_auto_confirm_worker", None) is w:
+            self._auto_confirm_worker = None
+        try:
+            if self._auto_confirm_queue:
+                QTimer.singleShot(0, self._pump_auto_confirm)
+        except Exception:
+            pass
+
+    def _on_auto_confirm_done(self, payload):
+        try:
+            p = payload or {}
+            updated = p.get("updated") or []
+            errs = p.get("errs") or []
+            if updated:
+                try:
+                    self._apply_orders_local(updated=updated)
+                except Exception:
+                    pass
+                Toast.info(self, "已自动确认",
+                           f"自动确认 {len(updated)} 单（操作人记为「自动确认（{self._owner()}）」）")
+            if errs:
+                Toast.warn(self, "自动确认部分失败", "\n".join(errs[:5]))
+        except Exception:
+            pass
+
+    def _on_auto_confirm_fail(self, err):
+        try:
+            Toast.warn(self, "自动确认失败", str(err))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _need_count_judge(o):
+        """修改满 3 次且这一轮修改尚未做过规则判定（+N / 不加条）时需要人工判定。"""
+        try:
+            rev = int(o.get("reviseCount") or 0)
+            if rev < 3:
+                return False
+            best = 0
+            for a in (o.get("adjustList") or []):
+                if isinstance(a, dict) and a.get("kind") == "rule":
+                    best = max(best, int(a.get("rev") or 0))
+            return best < rev
+        except Exception:
+            return False
+
+    def _adjust_order(self, oid, then_confirm=False):
+        """打开人工调条窗口并写入事件；成功返回更新后的订单 dict，取消/失败返回 None。"""
+        o = self._order_by_id(oid)
+        if not o:
+            return None
+        if o.get("status") not in ("pending", "locked"):
+            Toast.info(self, "不能调条", "只有「待确认」或「已锁定」的单可以人工调条。")
+            return None
+        dlg = CountAdjustDialog(self, o, for_confirm=bool(then_confirm))
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return None
+        except Exception:
+            return None
+        rd = dlg.result_data()
+        try:
+            updated = self.mw.store.adjust_order_count(
+                oid, self._actor(o), rd.get("delta") or 0,
+                fault=rd.get("fault") or "", reason=rd.get("reason") or "",
+                kind=rd.get("kind") or "rule", rev=int(o.get("reviseCount") or 0))
+        except Exception as e:
+            Toast.warn(self, "调条失败", str(e))
+            return None
+        try:
+            self._apply_orders_local(updated=[updated])
+        except Exception:
+            pass
+        d = float(rd.get("delta") or 0)
+        if abs(d) < 0.5:
+            msg = "已记录判定：本次不加条"
+        else:
+            msg = (f"已人工调整 {'+' if d > 0 else ''}{billing.fmt_count(d)} 条，"
+                   f"当前共 {billing.fmt_count(updated.get('count'))} 条")
+            if rd.get("fault"):
+                msg += f"（{COUNT_FAULT_LABELS.get(rd['fault'], rd['fault'])}）"
+        try:
+            Toast.info(self, "人工调条", msg)
+        except Exception:
+            pass
+        return updated
+
+    @staticmethod
+    def _group_rank(o):
+        st = o.get("status")
+        if st == "pending":
+            return 0 if order_rework_resubmitted(o) else 1
+        if st == "returned":
+            return 2
+        if st == "locked":
+            return 3
+        return 4
+
+    @classmethod
+    def _status_time(cls, o):
+        """排序用「当前状态的关键时间」：待确认=提交时间；已退回=退回时间；已锁定=锁定时间。"""
+        st = o.get("status")
+        if st == "locked":
+            s = str(o.get("lockedAt") or "").strip()
+        elif st == "returned":
+            s = str(o.get("returnedAt") or "").strip()
+        else:
+            s = str(o.get("submittedAt") or "").strip()
+        return s or cls._submit_ts(o)
+
+    def _row_state_key(self, o):
+        return (o.get("status"), bool(order_rework_resubmitted(o)))
+
+    def _card_time_info(self, o):
+        """卡片「时间」显示文本 + 悬停详细时间（显示字段与排序字段一致）。"""
+        st = o.get("status")
+        ts = self._status_time(o)
+        if st == "locked":
+            label = "锁定"
+        elif st == "returned":
+            label = "退回"
+        else:
+            label = "提交"
+        t = str(ts or "")[:16].replace("T", " ")
+        short = t[5:16] if len(t) >= 16 else t
+        show = (f"{label} {short}" if short else "")
+        lines = []
+        vs = [v for v in (o.get("versions") or []) if isinstance(v, dict)]
+        if vs:
+            first_s = str(vs[0].get("createdAt") or "")[:16].replace("T", " ")
+            last_s = str(vs[-1].get("createdAt") or "")[:16].replace("T", " ")
+            lines.append(f"首次提交：{first_s or '—'}")
+            lines.append(f"最新提交：{last_s or '—'}（V{vs[-1].get('version', len(vs))}）")
+        else:
+            lines.append(f"提交时间：{str(o.get('submittedAt') or '—')[:16].replace('T', ' ')}")
+        if o.get("lockedAt"):
+            lines.append(f"锁定时间：{str(o.get('lockedAt'))[:16].replace('T', ' ')}")
+        if o.get("returnedAt"):
+            kind = "返修退回" if o.get("returnedKind") == "rework" else "退回"
+            lines.append(f"{kind}时间：{str(o.get('returnedAt'))[:16].replace('T', ' ')}")
+        return show, "\n".join(lines)
+
+    def _show_more_cards(self):
+        """待确认页：追加渲染下一批 30 张卡片。"""
+        try:
+            cur = max(1, int(self._card_limit or CONFIRM_CARD_PAGE_SIZE))
+        except Exception:
+            cur = CONFIRM_CARD_PAGE_SIZE
+        self._card_limit = cur + CONFIRM_CARD_PAGE_SIZE
+        self._fill(force=True, keep_order=True)
+
+    def _update_cards_more(self, total_n, shown_n):
+        try:
+            if total_n > shown_n:
+                self.cards_more_lbl.setText(
+                    f"已显示 {shown_n} / {total_n} 张（为避免卡顿分批加载，点右侧继续显示）")
+                self.cards_more_bar.setVisible(True)
+            else:
+                self.cards_more_bar.setVisible(False)
+        except Exception:
+            pass
+
+    def _flash_moved(self, oids):
+        """确认 / 退回等状态变化重排后：短暂高亮卡片；不在视野内则滚到它，避免找不到卡片。"""
+        for oid in (oids or []):
+            card = (self._cards or {}).get(oid)
+            if card is None:
+                continue
+            try:
+                if not card.isVisible():
+                    self.scroll.ensureWidgetVisible(card, 0, 80)
+                card.flash()
+            except RuntimeError:
+                pass
+            except Exception:
+                pass
+
+    def _cancel_detect(self):
+        """中断检测：停止当前正在检测的视频，并清空后面排队的检测任务。"""
+        try:
+            if not self.detecting and not self.detect_queue:
+                try:
+                    self.btn_cancel_detect.setVisible(False)
+                except Exception:
+                    pass
+                return
+            ver_by_oid = {}
+            for o in (self.orders_all or []):
+                try:
+                    ver_by_oid[o.get("orderId") or ""] = int(o.get("version") or 0)
+                except Exception:
+                    ver_by_oid[o.get("orderId") or ""] = 0
+            # 当前正在检测 + 排队中的都记入“本次运行不自动重检”，避免自动刷新马上又启动
+            for oid in list(self.detecting):
+                self._detect_skipped.add((oid, ver_by_oid.get(oid, 0)))
+            for oid, _force in list(self.detect_queue):
+                self._detect_skipped.add((oid, ver_by_oid.get(oid, 0)))
+            self.detect_queue = []
+            ev = self._detect_cancel
+            if ev is not None:
+                ev.set()
+            try:
+                self.btn_cancel_detect.setText("正在中断…")
+                self.btn_cancel_detect.setEnabled(False)
+            except Exception:
+                pass
+            try:
+                self.mw.statusBar().showMessage(
+                    "已请求中断检测：停止当前检测并清空排队任务（不会保留不完整的检测结果）", 6000)
+            except Exception:
+                pass
+            if not self.detecting and (self.detect_worker is None or not self.detect_worker.isRunning()):
+                self._hide_detect_controls()
+        except Exception:
+            pass
+
+    def _hide_detect_controls(self):
+        try:
+            self.detect_bar.setVisible(False)
+            self.detect_bar.setRange(0, 1)
+            self.detect_bar.setValue(0)
+            self.detect_bar.setFormat("检测中…")
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
+        try:
+            self.btn_cancel_detect.setVisible(False)
+            self.btn_cancel_detect.setText("中断检测")
+            self.btn_cancel_detect.setEnabled(True)
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
 
     @staticmethod
     def _mk_action_btn(sp):
@@ -6376,8 +7781,8 @@ class OwnerConfirmTab(QWidget):
             pass
         return True
 
-    def _fill_fingerprint(self, vis):
-        """当前表格要展示的数据快照：与上次一致时不重建整表（避免定时刷新闪烁、丢失焦点/滚动）。"""
+    def _fill_fingerprint(self, vis, total_n=None, shown_n=None):
+        """当前卡片要展示的数据快照：与上次一致时不重建卡片（避免定时刷新闪烁、丢失焦点/滚动）。"""
         parts = []
         for o in vis:
             rv = o.get("review") or {}
@@ -6392,33 +7797,56 @@ class OwnerConfirmTab(QWidget):
                 o.get("returnedKind"),
                 tuple((n.get("time"), n.get("text")) for n in (o.get("feedbackNotes") or [])),
                 tuple(o.get("feedbackImages") or []),
-                o.get("lockedAt"), o.get("submittedAt"),
+                o.get("lockedAt"), o.get("submittedAt"), o.get("returnedAt"),
                 o.get("orderId") in self.detecting,
+                o.get("reviseCount"), o.get("countAdjust"),
+                tuple((a.get("delta"), a.get("fault"), a.get("reason"), a.get("rev"), a.get("declined"),
+                       a.get("kind")) for a in (o.get("adjustList") or []) if isinstance(a, dict)),
             ))
+        if total_n is None:
+            total_n = len(parts)
+        if shown_n is None:
+            shown_n = len(parts)
         return (self.filter_combo.currentText(), self.editor_combo.currentText(),
-                self._detect_mode(), tuple(self._cand_pairs), tuple(parts))
+                self._detect_mode(), int(total_n), int(shown_n), tuple(parts))
 
     def _fill(self, force=True, keep_order=False):
         prev_oid = self._selected_oid()
         if self._ver_sel:
             ids = {o["orderId"] for o in self.orders_all}
             self._ver_sel = {k: v for k, v in self._ver_sel.items() if k in ids}
-        vis = self._visible_orders()
+        vis_all = self._visible_orders()
+        # 视图上下文（号主 / 筛选 / 剪辑师 / 管理员号主）：变化时重置分批显示为前 30 张
+        ctx = (self._is_admin(), self._owner() if not self._is_admin() else self._admin_owner_sel(),
+               self.filter_combo.currentText(), self.editor_combo.currentText())
+        if ctx != self._card_ctx:
+            self._card_ctx = ctx
+            self._card_limit = CONFIRM_CARD_PAGE_SIZE
+        self._cards_total = len(vis_all)
+        try:
+            _lim = max(1, int(self._card_limit or CONFIRM_CARD_PAGE_SIZE))
+        except Exception:
+            _lim = CONFIRM_CARD_PAGE_SIZE
+        vis = vis_all[:_lim]
+        new_state = {o.get("orderId"): self._row_state_key(o) for o in vis}
         if keep_order and self.row_oids:
-            # 仅本页主动就地更新（确认 / 改档 / 改客群）时保留原卡片位置，避免卡片跳动；
-            # 外部刷新（新单 / 返修重交）始终按提交时间重排，返修重交的卡片排到最上面。
+            # 仅状态没变的就地更新（改档 / 改客群 / 备注等）保留原卡片位置，避免无谓跳动；
+            # 确认 / 退回等状态变化一律立刻按新规则重排（已锁定按锁定时间倒序、已退回按退回时间倒序）。
             cur_ids = set(self.row_oids)
             new_ids = {o.get("orderId") for o in vis}
-            if cur_ids == new_ids:
+            if cur_ids == new_ids and dict(getattr(self, "_row_state", {}) or {}) == new_state:
                 pos = {oid: i for i, oid in enumerate(self.row_oids)}
                 vis = sorted(vis, key=lambda o: pos.get(o.get("orderId"), 1 << 30))
-        fp = self._fill_fingerprint(vis)
+        fp = self._fill_fingerprint(vis, total_n=len(vis_all), shown_n=len(vis))
         pending = sum(1 for o in self.orders_all if o["status"] == "pending")
         locked = sum(1 for o in self.orders_all if o["status"] == "locked")
+        _pfx = "管理员视图 · 全部号主" if self._is_admin() else "我名下"
         if not force and fp == self._fill_fp:
-            self.info_lbl.setText(f"我名下共 {len(self.orders_all)} 单：待确认 {pending} · 已锁定 {locked} · 当前显示 {len(vis)} 条")
+            self._row_state = new_state
+            self.info_lbl.setText(f"{_pfx}共 {len(self.orders_all)} 单：待确认 {pending} · 已锁定 {locked} · 当前显示 {len(vis)} 条")
             self._apply_selection()
             self._sync_views()
+            self._update_cards_more(len(vis_all), len(vis))
             return
         self._fill_fp = fp
         scroll_v = None
@@ -6428,7 +7856,9 @@ class OwnerConfirmTab(QWidget):
             except Exception:
                 scroll_v = None
         self._render_cards(vis, restore_scroll=scroll_v)
-        self.info_lbl.setText(f"我名下共 {len(self.orders_all)} 单：待确认 {pending} · 已锁定 {locked} · 当前显示 {len(vis)} 条")
+        self._row_state = new_state
+        self.info_lbl.setText(f"{_pfx}共 {len(self.orders_all)} 单：待确认 {pending} · 已锁定 {locked} · 当前显示 {len(vis)} 条")
+        self._update_cards_more(len(vis_all), len(vis))
         if prev_oid and prev_oid in self.row_oids:
             self._sel_oid = prev_oid
         else:
@@ -6453,23 +7883,22 @@ class OwnerConfirmTab(QWidget):
             o.get("tier"), float(o.get("count") or 0), o.get("durationSec"),
             int(o.get("version") or 0),
             tuple(int(v.get("version") or 0) for v in (o.get("versions") or []) if isinstance(v, dict)),
-            o.get("lockedAt") or o.get("submittedAt") or "",
+            o.get("lockedAt") or "", o.get("submittedAt") or "", o.get("returnedAt") or "",
+            bool(order_rework_resubmitted(o)),
             rv_txt, rv_c, p, self._detect_mode(),
+            int(o.get("reviseCount") or 0), float(o.get("countAdjust") or 0),
+            tuple((a.get("delta"), a.get("fault"), a.get("reason"), a.get("rev"), a.get("declined"),
+                   a.get("kind")) for a in (o.get("adjustList") or []) if isinstance(a, dict)),
         )
 
     def _render_cards(self, vis, restore_scroll=None):
-        """按当前可见订单增量更新卡片墙：只重建内容变化的卡片，其余复用。"""
+        """按当前可见订单增量更新卡片墙：只重建内容变化的卡片，只移动位置变化的卡片。"""
         grid = self.card_grid
         old_cards = dict(self._cards or {})
         new_cards = {}
         new_oids = []
         try:
             self.card_area.setUpdatesEnabled(False)
-            for c in list(old_cards.values()):
-                try:
-                    grid.removeWidget(c)
-                except Exception:
-                    pass
             for o in vis:
                 oid = o["orderId"]
                 sig = self._card_sig(o)
@@ -6478,6 +7907,12 @@ class OwnerConfirmTab(QWidget):
                     new_cards[oid] = card
                 else:
                     if card is not None:
+                        # 内容变了：旧的从网格移除再销毁（新卡片位置由 _relayout 增量补上）
+                        try:
+                            grid.removeWidget(card)
+                        except Exception:
+                            pass
+                        self._card_pos.pop(oid, None)
                         try:
                             card.hide()
                             card.setParent(None)
@@ -6494,6 +7929,11 @@ class OwnerConfirmTab(QWidget):
             for oid, c in old_cards.items():
                 if oid not in new_cards:
                     try:
+                        grid.removeWidget(c)
+                    except Exception:
+                        pass
+                    self._card_pos.pop(oid, None)
+                    try:
                         c.hide()
                         c.setParent(None)
                         c.deleteLater()
@@ -6505,6 +7945,9 @@ class OwnerConfirmTab(QWidget):
             for c in new_cards.values():
                 if getattr(c, "thumb_key", ""):
                     self._thumb_cards[c.thumb_key] = c
+            for oid in list(self._card_pos):
+                if oid not in new_cards:
+                    self._card_pos.pop(oid, None)
         finally:
             self.card_area.setUpdatesEnabled(True)
         self._relayout()
@@ -6527,6 +7970,8 @@ class OwnerConfirmTab(QWidget):
         try:
             lst = list(self.orders_all)
             by_id = {x.get("orderId"): i for i, x in enumerate(lst)}
+            old_state = {x.get("orderId"): self._row_state_key(x) for x in lst}
+            moved = []
             for st in (updated or []):
                 if not isinstance(st, dict):
                     continue
@@ -6539,11 +7984,14 @@ class OwnerConfirmTab(QWidget):
                     by_id[oid] = len(lst) - 1
                 else:
                     lst[i] = st
+                if old_state.get(oid) != self._row_state_key(st):
+                    moved.append(oid)
             if removed_oids:
                 rem = set(removed_oids)
                 lst = [x for x in lst if x.get("orderId") not in rem]
             self.orders_all = lst
             self._fill(force=False, keep_order=True)
+            self._flash_moved(moved)
             self._enqueue_missing()
         except Exception:
             pass
@@ -6570,6 +8018,10 @@ class OwnerConfirmTab(QWidget):
             group_widget.setMinimumWidth(100)
         except Exception:
             pass
+        try:
+            card._group_cb = group_widget
+        except Exception:
+            pass
 
         if o["status"] in ("pending", "locked"):
             tier_widget = self._make_tier_combo(o)
@@ -6578,12 +8030,14 @@ class OwnerConfirmTab(QWidget):
             tier_widget = o.get("tier") or ""
 
         rv_txt, rv_c = self._review_text(o)
-        tm = (o.get("lockedAt") or o.get("submittedAt") or "")[:16].replace("T", " ")
-        if len(tm) >= 16:
-            tm = tm[5:16]      # 只留「月-日 时:分」，避免时间标签把卡片撑得过宽
+        tm, tm_tip = self._card_time_info(o)
         cnt = billing.fmt_count(o.get("count"))
+        _ed_txt = (o.get("editor") or "") + ("（自剪）" if o.get("source") == "owner_self" else "")
+        if o.get("status") == "pending" and order_rework_resubmitted(o):
+            _ed_txt += " · 返修重交"
+        _adj_txt, _adj_tip = count_adjust_display(o, owner_view=True)
         card.bind(
-            editor_text=(o.get("editor") or "") + ("（自剪）" if o.get("source") == "owner_self" else ""),
+            editor_text=_ed_txt,
             version_widget=ver_widget,
             group_widget=group_widget,
             tier_widget=tier_widget,
@@ -6592,8 +8046,15 @@ class OwnerConfirmTab(QWidget):
             review_color=rv_c,
             dur_text=billing.fmt_duration(o.get("durationSec") or 0),
             time_text=tm,
+            time_tip=tm_tip,
+            adjust_text=_adj_txt,
+            adjust_tip=_adj_tip,
             action_widget=self._make_card_actions(o),
         )
+        try:
+            card._prio_high = bool(o.get("status") == "pending")
+        except Exception:
+            pass
         card.clicked.connect(self._on_card_clicked)
         card.doubleClicked.connect(self._on_card_double_clicked)
         try:
@@ -6622,7 +8083,7 @@ class OwnerConfirmTab(QWidget):
             pass
 
     def _relayout(self):
-        """按滚动区可用宽度重排卡片：每行卡片数自适应，卡片宽度铺满整行。"""
+        """按滚动区可用宽度重排卡片：每行卡片数自适应；只对位置变化的卡片重新放置。"""
         if self._relayouting:
             return
         self._relayouting = True
@@ -6641,23 +8102,30 @@ class OwnerConfirmTab(QWidget):
                     self._set_card_width(c, w)
             self._card_cols = cols
             grid = self.card_grid
-            cards = [self._cards[oid] for oid in self.row_oids if oid in self._cards]
-            for c in cards:
-                try:
-                    grid.removeWidget(c)
-                except Exception:
-                    pass
-            for i, card in enumerate(cards):
-                grid.addWidget(card, i // cols, i % cols)
-            for c in range(max(cols, 1), 64):
-                grid.setColumnStretch(c, 0)
-            for c in range(max(cols, 1)):
-                grid.setColumnStretch(c, 0)
+            if cols != self._grid_cols:
+                for c in range(max(cols, 1), 64):
+                    grid.setColumnStretch(c, 0)
+                for c in range(max(cols, 1)):
+                    grid.setColumnStretch(c, 0)
+                self._grid_cols = cols
+            placed = set()
+            for i, oid in enumerate(self.row_oids):
+                card = self._cards.get(oid)
+                if card is None:
+                    continue
+                pos = (i // cols, i % cols)
+                placed.add(oid)
+                if self._card_pos.get(oid) != pos:
+                    grid.addWidget(card, pos[0], pos[1])
+                    self._card_pos[oid] = pos
+            for oid in list(self._card_pos):
+                if oid not in placed:
+                    self._card_pos.pop(oid, None)
         except Exception:
             pass
         finally:
             self._relayouting = False
-        # 位置变了：重新按可见区请求缩略图
+        # 位置变了 / 新卡片加入：重新按可见区请求缩略图
         self._schedule_thumbs()
 
     def _on_card_clicked(self, oid):
@@ -6693,24 +8161,40 @@ class OwnerConfirmTab(QWidget):
             pass
 
     def _request_visible_thumbs(self):
-        cards = list(self._cards.values())
+        cards = [self._cards[oid] for oid in (self.row_oids or []) if oid in (self._cards or {})]
         if not cards:
             return
         try:
             vp = self.scroll.viewport()
             vrect = vp.rect()
         except Exception:
+            vp = None
             vrect = None
-        for card in cards:
-            if card.thumb_done or not card.thumb_key:
+        cols = max(1, int(self._card_cols or 1))
+        near = 240        # 可视区上下各预留一段，滚动时不闪
+        n = len(cards)
+        skip_until = -1
+        for i, card in enumerate(cards):
+            if i < skip_until:
                 continue
             if vrect is not None:
                 try:
+                    if i % cols == 0:
+                        # 每行只量第一张：远在可视区上方的整行跳过，远在下方的直接结束
+                        row_top = card.mapTo(vp, QPoint(0, 0)).y()
+                        row_h = card.height() or 1
+                        if row_top > vrect.bottom() + near:
+                            break
+                        if row_top + row_h < vrect.top() - near:
+                            skip_until = min(n, i + cols)
+                            continue
                     tl = card.mapTo(vp, QPoint(0, 0))
-                    if not vrect.intersects(QRect(tl, card.size())):
+                    if not vrect.intersects(QRect(tl, card.size()).adjusted(0, -near, 0, near)):
                         continue
                 except Exception:
                     pass
+            if card.thumb_done or not card.thumb_key:
+                continue
             data = self._thumb_cache.get(card.thumb_key)
             if data is not None:
                 try:
@@ -6724,6 +8208,9 @@ class OwnerConfirmTab(QWidget):
                 continue
             self._thumb_pending.add(card.thumb_key)
             try:
+                self._thumb_cache.request(card.thumb_key, card.thumb_path,
+                                          high=bool(getattr(card, "_prio_high", False)))
+            except TypeError:
                 self._thumb_cache.request(card.thumb_key, card.thumb_path)
             except Exception:
                 self._thumb_pending.discard(card.thumb_key)
@@ -6856,8 +8343,6 @@ class OwnerConfirmTab(QWidget):
             _after = o.get("status") != "pending"
             if o["orderId"] in self.detecting:
                 _tip = "（检测中…）"
-            elif not self._detect_enabled():
-                _tip = "（内容检测未开启，可由管理员在管理中心开启）"
             elif self._detect_mode() == "manual" and self._view_parent is None:
                 _tip = "，点卡片里『重新检测』" if _after else "，点卡片里『检测』"
             elif self._view_parent is not None:
@@ -6909,6 +8394,25 @@ class OwnerConfirmTab(QWidget):
         if not orders:
             Toast.info(self, "确认锁定", "选中的单里没有可确认的待确认单（已锁定 / 已退回的已跳过）。")
             return
+        # 修改满 3 次（版本 V2/V3/V4…）且本轮修改还没做过人工判定：确认前先让号主判定 +N / 不加条
+        judged = []
+        skip_judge = 0
+        for o in orders:
+            try:
+                if int(o.get("reviseCount") or 0) >= 3 and self._need_count_judge(o):
+                    upd = self._adjust_order(o["orderId"], then_confirm=True)
+                    if upd is None:
+                        skip_judge += 1
+                        continue
+                    o = upd if isinstance(upd, dict) else (self._order_by_id(o["orderId"]) or o)
+            except Exception:
+                pass
+            judged.append(o)
+        orders = judged
+        skipped += skip_judge
+        if not orders:
+            Toast.info(self, "确认锁定", "未确认（修改次数判定已取消或没有可确认的单）。")
+            return
         if len(orders) == 1:
             o = orders[0]
             title = "确认锁定"
@@ -6934,7 +8438,7 @@ class OwnerConfirmTab(QWidget):
         confirmed = []
         for o in orders:
             try:
-                st = self.mw.store.confirm_order(o["orderId"], self._owner())
+                st = self.mw.store.confirm_order(o["orderId"], self._actor(o))
                 ok_n += 1
                 self.checked.discard(o["orderId"])
                 if st:
@@ -7051,7 +8555,13 @@ class OwnerConfirmTab(QWidget):
     # ---------------- detection
 
     def _need_detect(self, o):
-        return o["status"] == "pending" and not o.get("review")
+        if o["status"] != "pending" or o.get("review"):
+            return False
+        try:
+            key = (o.get("orderId") or "", int(o.get("version") or 0))
+        except Exception:
+            key = (o.get("orderId") or "", 0)
+        return key not in self._detect_skipped
 
     def _detect_enabled(self):
         """内容检测总开关（全局设置，开源版默认关闭）。"""
@@ -7061,10 +8571,16 @@ class OwnerConfirmTab(QWidget):
             return False
 
     def _detect_mode(self):
-        """检测模式：disabled=管理员未开启检测；auto=刷新/来新单自动检测；manual=只点『检测』按钮才检测。"""
-        if not self._detect_enabled():
-            return "disabled"
-        return "auto" if str(gsettings.option("detect_mode", "manual") or "").strip().lower() == "auto" else "manual"
+        """检测模式：off = 关闭；auto = 刷新/来新单自动检测；manual = 只点『检测』按钮才检测。"""
+        try:
+            if not gsettings.option("detect_enabled", False):
+                return "off"
+        except Exception:
+            return "off"
+        return "auto" if str(gsettings.option("detect_mode", "manual") or "manual").strip().lower() == "auto" else "manual"
+
+    def _detect_enabled(self):
+        return self._detect_mode() != "off"
 
     def _apply_detect_mode_ui(self):
         # 检测按钮已挪到每张卡片里（待确认『检测』/ 已锁定·已退回『重新检测』），不再随手动/自动模式显示隐藏
@@ -7110,9 +8626,7 @@ class OwnerConfirmTab(QWidget):
     def _detect_all_missing(self):
         if self._view_parent is not None:
             return
-        if not self._detect_enabled():
-            Toast.info(self, "检测未开启", "内容检测默认关闭，可由管理员在『管理中心 → 全局设置』开启。")
-            return
+        self._detect_skipped.clear()
         self.detect_queue = [(o["orderId"], False) for o in self.orders_all if o["status"] == "pending" and not o.get("review")]
         self._pump_detect()
         if not self.detect_queue and not self.detecting:
@@ -7121,13 +8635,11 @@ class OwnerConfirmTab(QWidget):
     def _redetect_order(self, oid):
         if not oid:
             return
-        if not self._detect_enabled():
-            Toast.info(self, "检测未开启", "内容检测默认关闭，可由管理员在『管理中心 → 全局设置』开启。")
-            return
         try:
             if oid in self.detecting:
                 Toast.info(self, "检测", "这一单正在检测中，请稍候…")
                 return
+            self._detect_skipped = {k for k in self._detect_skipped if k[0] != oid}
             self.detect_queue = [x for x in self.detect_queue if x[0] != oid]
             self.detect_queue.insert(0, (oid, True))
             self._pump_detect()
@@ -7149,6 +8661,8 @@ class OwnerConfirmTab(QWidget):
             if o is None:
                 continue
             self.detecting.add(oid)
+            cancel_ev = threading.Event()
+            self._detect_cancel = cancel_ev
             self._refresh_review_cell(oid, "检测中…", C_BLUE)
             if o["orderId"] == self._selected_oid():
                 self._on_select()
@@ -7156,20 +8670,25 @@ class OwnerConfirmTab(QWidget):
                 self.detect_bar.setVisible(True)
                 self.detect_bar.setRange(0, 0)
                 self.detect_bar.setFormat("检测中…")
+                self.btn_cancel_detect.setText("中断检测")
+                self.btn_cancel_detect.setEnabled(True)
+                self.btn_cancel_detect.setVisible(True)
             except RuntimeError:
                 pass
             store = self.mw.store
             v = int(o["version"])
             fp = o.get("filePath") or ""
             fps = float(gsettings.option("detect_fps", 0.5) or 0.5)
-            width = int(self.mw.cfg.get("detect", {}).get("width", 640) or 640)
+            width = int((self.mw.cfg.get("detect") or {}).get("width", 640) or 640)
             out_dir = store.review_dir(oid, v)
 
-            def job(progress, msg, oid=oid, v=v, fp=fp, out_dir=out_dir, fps=fps, width=width):
+            def job(progress, msg, oid=oid, v=v, fp=fp, out_dir=out_dir, fps=fps, width=width,
+                    cancel_ev=cancel_ev):
                 if not fp or not Path(fp).exists():
                     return {"status": "error", "error": "成片文件不存在", "hits": [], "version": v}
                 res = detect.detect_video(fp, out_dir, fps=fps, width=width,
-                                          progress_cb=lambda i, n: progress((i, n)))
+                                          progress_cb=lambda i, n: progress((i, n)),
+                                          cancel_event=cancel_ev)
                 res["version"] = v
                 return res
 
@@ -7202,28 +8721,47 @@ class OwnerConfirmTab(QWidget):
                 pass
 
     def _on_detect_done(self, oid, v, res):
-        try:
-            self.mw.store.save_review(oid, v, res)
-        except Exception:
-            pass
+        res = res or {}
+        cancelled = (res.get("status") == "cancelled")
         o = next((x for x in self.orders_all if x["orderId"] == oid), None)
-        if o is not None:
-            o["review"] = res
+        if cancelled:
+            # 中断：不写 review（保留原有检测结果与截图），记入取消名单，自动刷新不再重复检测
+            try:
+                self._detect_skipped.add((oid, int(v or 0)))
+            except Exception:
+                pass
+            if o is not None:
+                rv_txt, rv_c = self._review_text(o)
+                self._refresh_review_cell(oid, rv_txt, rv_c)
+            try:
+                self.mw.statusBar().showMessage(
+                    "已中断检测（不会写入不完整的检测结果；需要时再点卡片『检测』或顶部『检测』重新开始）", 7000)
+            except Exception:
+                pass
+        else:
+            try:
+                self.mw.store.save_review(oid, v, res)
+            except Exception:
+                pass
+            if o is not None:
+                o["review"] = res
+            try:
+                self._detect_skipped = {k for k in self._detect_skipped if k[0] != oid}
+            except Exception:
+                pass
+            rv_txt, rv_c = self._review_text({"orderId": oid, "review": res})
+            self._refresh_review_cell(oid, rv_txt, rv_c)
         self.detecting.discard(oid)
-        rv_txt, rv_c = self._review_text({"orderId": oid, "review": res})
-        self._refresh_review_cell(oid, rv_txt, rv_c)
         if oid == self._selected_oid():
             self._on_select()
         self.detect_worker = None
+        self._detect_cancel = None
+        if cancelled:
+            self._hide_detect_controls()
+            return
         self._pump_detect()
         if self.detect_worker is None:
-            try:
-                self.detect_bar.setVisible(False)
-                self.detect_bar.setRange(0, 1)
-                self.detect_bar.setValue(0)
-                self.detect_bar.setFormat("检测中…")
-            except RuntimeError:
-                pass
+            self._hide_detect_controls()
 
     def _refresh_review_cell(self, oid, text, color):
         card = self._cards.get(oid)
@@ -7400,7 +8938,8 @@ class TaskRecycleDialog(QDialog):
         if ans != QMessageBox.StandardButton.Yes:
             return
         try:
-            res = library.restore_task(self.mw.store, name, actor=self._owner())
+            _actor = "管理员" if self.mw.current.get("role") == "admin" else self._owner()
+            res = library.restore_task(self.mw.store, name, actor=_actor)
         except Exception as e:
             Toast.warn(self, "恢复失败", str(e))
             return
@@ -7469,7 +9008,9 @@ class RecycleDialog(QDialog):
         store = self.mw.store
         owner = ""
         try:
-            owner = self.tab._owner()
+            owner = ""
+            if not getattr(self.tab, "_is_admin", lambda: False)():
+                owner = self.tab._owner()
         except Exception:
             owner = ""
         try:
@@ -7561,7 +9102,8 @@ class RecycleDialog(QDialog):
         if ans != QMessageBox.StandardButton.Yes:
             return
         try:
-            res = self.mw.store.restore_order(rec.get("name") or "", by=self.tab._owner())
+            res = self.mw.store.restore_order(rec.get("name") or "",
+                                              by=(self.tab._actor() if hasattr(self.tab, "_actor") else self.tab._owner()))
         except Exception as e:
             Toast.warn(self, "恢复失败", str(e))
             return
@@ -8255,6 +9797,7 @@ class StatsTab(QWidget):
         self.btn_refresh.setEnabled(False)
         self.info_lbl.setText("统计中…")
         store = self.mw.store
+        feed = self.mw._order_feed()
         qd = self.month_edit.date()
         year, month = qd.year(), qd.month()
         ad = self.asof_edit.date()
@@ -8265,7 +9808,7 @@ class StatsTab(QWidget):
         def job(progress, msg):
             role = self.mw.current.get("role", "")
             who = (self.mw.current.get("name", "") or "").strip()
-            orders = store.all_orders()
+            orders = feed.refresh()
             groups = store.load_groups()
             # 按身份限定统计范围：号主只看本人及名下剪辑师的数据；剪辑师只看本人数据
             orders, groups, scope = report.scope_data(orders, groups, role, who)
@@ -8277,7 +9820,14 @@ class StatsTab(QWidget):
             if filter_editor:
                 r1 = report.filter_editor_rows(r1, filter_editor)
                 r3 = report.filter_editor_rows(r3, filter_editor)
-            return {"h1": h1, "r1": r1, "h2": h2, "r2": r2, "h3": h3, "r3": r3,
+            try:
+                _inc_own = (role == "owner")
+                detail_sheets = report.person_detail_sheets(
+                    orders, year, month, include_editors=True,
+                    include_owners=(role in ("owner", "admin")), scope=scope.get("scope_note", ""))
+            except Exception:
+                detail_sheets = []
+            return {"h1": h1, "r1": r1, "h2": h2, "r2": r2, "h3": h3, "r3": r3, "detail_sheets": detail_sheets,
                     "year": year, "month": month, "as_of": as_of, "day": day,
                     "n_orders": len(orders), "filter_editor": filter_editor,
                     "owner_scope": owner_scope}
@@ -8341,7 +9891,8 @@ class StatsTab(QWidget):
             if t3_rows:
                 t3_rows = t3_rows + [report.sum_daily_rows(self.t3_headers, t3_rows)]
             report.export_excel(path, self.t1_headers, self.t1_rows, self.t2_headers, self.t2_rows, meta,
-                                t3_headers=self.t3_headers, t3_rows=t3_rows)
+                                t3_headers=self.t3_headers, t3_rows=t3_rows,
+                                detail_sheets=self.meta.get("detail_sheets"))
             Toast.info(self, "导出成功", f"已导出：\n{path}")
         except Exception as e:
             Toast.warn(self, "导出失败", str(e))
@@ -8503,17 +10054,13 @@ class StatsTableWindow(QWidget):
         if not d:
             return "暂无统计数据，点『刷新』开始统计。"
         extra = ""
-        if d.get("owner_scope"):
-            extra = f" · 仅号主 {d.get('owner_scope')} 本人及名下剪辑师数据"
-        elif d.get("filter_editor"):
-            extra = f" · 仅显示 {d.get('filter_editor')} 本人的数据"
+        if d.get("filter_editor"):
+            extra = f" · 仅显示 {d.get('filter_editor')} 的条数"
         if self.which == "t1":
             return (f"{d.get('year')}年{d.get('month')}月 · 按号主确认锁定日归月 · 含号主自剪 · "
                     f"{len(tab.t1_rows)} 行 · 共 {d.get('n_orders', 0)} 张单{extra}")
         if self.which == "tb":
-            _base1 = billing.base_tier_name()
-            _wtxt1 = " / ".join(f"{t}×{billing.TIER_WEIGHTS.get(t, 1):g}" for t in billing.TIERS)
-            return (f"当日 {d.get('day')} · 按首次交片日（只记当天新增）· 仅已锁定单 · 含号主自剪 · 折算{_base1}（{_wtxt1}）· "
+            return (f"当日 {d.get('day')} · 按首次交片日（只记当天新增）· 仅已锁定单 · 含号主自剪 · 折算普剪（高剪×3 / 中剪×2 / 普剪×1）· "
                     f"{len(tab.t3_rows)} 人{extra}")
         return f"截至 {d.get('as_of')} · 上线起累计 · 复购并入同一客户群 · 共 {len(tab.t2_rows)} 个客户群{extra}"
 
@@ -9741,7 +11288,7 @@ class AdminCenterTab(QWidget):
             root = ""
         bdir = Path(root) / "_系统" / "备份" if root else None
         bak_files = sorted(bdir.glob("backup_*.zip"), key=lambda p: p.name, reverse=True) if (bdir and bdir.is_dir()) else []
-        last = bak_files[0].name if bak_files else "（还没有备份）"
+        last = bak_files[0].name if bak_files else i18n.tr("（还没有备份）")
         self.maint_info.setText(
             f"数据根目录：{root}\n"
             f"账号文件：{self.store.accounts_path()}\n"
@@ -10929,6 +12476,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.cfg = appcfg.load_config()
+        try:
+            if appcfg.migrate_detect_fps_20(self.cfg):
+                appcfg.save_config(self.cfg)
+        except Exception:
+            pass
         self.setMinimumSize(900, 620)
         self._owners = []
         self._editors = []
@@ -10944,6 +12496,9 @@ class MainWindow(QMainWindow):
         self._hotkey_ok = True
         self._hotkey_msg = ""
         self._lingering_workers = []
+        # 标签页懒加载：非当前页先放占位控件，首次切到该页时才真正创建（加快启动、减少共享盘 I/O）
+        self._tab_factories = {}
+        self._building_tabs = False
         # 窗口：位置/大小记忆 + 贴边自动隐藏
         self._ready_geometry = False
         self._edge_enabled = bool(self.cfg.get("edge_hide", True))
@@ -10983,6 +12538,7 @@ class MainWindow(QMainWindow):
         self._notify_baseline_ready = False
         self._notify_gen = 0
         self._notify_checking = False
+        self._notify_owner_sig = None   # 上次轮询到的本号主订单快照（仅自身订单有变化才刷新待确认页）
         # 剪辑师端：成片被退回提醒（后台轮询自己名下 returned 单；提示音 + 托盘气泡 + 任务栏闪烁 + 弹窗）
         self._ret_timer = QTimer(self)
         self._ret_timer.setInterval(10000)
@@ -11033,7 +12589,7 @@ class MainWindow(QMainWindow):
         self._init_geometry()
         self._ready_geometry = True
         self._setup_tray()
-        self._start_dir_watchers()
+        QTimer.singleShot(3000 + random.randint(0, 2000), self._deferred_start_dir_watchers)
         QTimer.singleShot(1600, self._rebrand_shortcuts)
         self._install_hotkey()
         self.rebuild_users(prompt=True)
@@ -11049,8 +12605,13 @@ class MainWindow(QMainWindow):
     def _migrate_legacy_groups(self):
         if getattr(self, "_migrate_worker_running", False):
             return
-        self._migrate_worker_running = True
         store = self.store
+        try:
+            if store.migration_done("legacy_groups_v1"):
+                return
+        except Exception:
+            pass
+        self._migrate_worker_running = True
 
         def job(progress, msg):
             res = store.split_legacy_groups()
@@ -11080,6 +12641,10 @@ class MainWindow(QMainWindow):
     def _on_migrate_legacy_groups_done(self, res):
         try:
             self._migrate_worker_running = False
+            try:
+                self.store.mark_migration_done("legacy_groups_v1")
+            except Exception:
+                pass
         except Exception:
             pass
         res = res or {}
@@ -11190,6 +12755,9 @@ class MainWindow(QMainWindow):
             pythoncom.CoInitialize()
         except Exception:
             return
+        sh = None
+        sc = None
+        nsc = None
         try:
             exe_l = str(Path(sys.executable).resolve()).lower()
             sh = Dispatch("WScript.Shell")
@@ -11209,6 +12777,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     continue
                 for lnk in lnks:
+                    sc = None
+                    nsc = None
                     try:
                         if lnk.stem == APP_NAME:
                             continue
@@ -11230,9 +12800,16 @@ class MainWindow(QMainWindow):
                             pass
                     except Exception:
                         continue
+                    finally:
+                        # 每轮先放掉 COM 对象引用，避免撤销公寓后再 Release 引发访问违例
+                        sc = None
+                        nsc = None
         except Exception:
             pass
         finally:
+            sh = None
+            sc = None
+            nsc = None
             try:
                 import pythoncom
                 pythoncom.CoUninitialize()
@@ -11631,6 +13208,7 @@ class MainWindow(QMainWindow):
         self._notify_seen = set()
         self._notify_baseline_ready = False
         self._notify_checking = False
+        self._notify_owner_sig = None
         try:
             self._notify_timer.stop()
         except Exception:
@@ -11698,6 +13276,154 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
 
+    def _deferred_start_dir_watchers(self):
+        """延后启动共享盘目录监听（若期间保存过设置已启动过，则不重复）。"""
+        try:
+            if getattr(self, "_dir_watchers", None):
+                return
+            self._start_dir_watchers()
+        except Exception:
+            pass
+
+    def _add_lazy_tab(self, title, factory):
+        """添加一个懒加载标签：先放空占位控件，首次切到该页时再调用 factory() 创建真正的页面。"""
+        ph = QWidget(self.tabs)
+        ph.setProperty("_lazy_placeholder", True)
+        idx = self.tabs.addTab(ph, title)
+        self._tab_factories[title] = factory
+        try:
+            ph._lazy_factory = factory
+        except Exception:
+            pass
+        return idx
+
+    def _ensure_tab(self, title=None, index=None):
+        """确保指定标签页已真正创建（占位控件 → 真实页面，原位替换），返回真实页面。"""
+        if index is None:
+            if not title:
+                return None
+            index = -1
+            for i in range(self.tabs.count()):
+                if self.tabs.tabText(i) == title:
+                    index = i
+                    break
+            if index < 0:
+                return None
+        if index < 0 or index >= self.tabs.count():
+            return None
+        w = self.tabs.widget(index)
+        try:
+            if w is not None and not bool(w.property("_lazy_placeholder")):
+                return w
+        except RuntimeError:
+            return None
+        title = self.tabs.tabText(index)
+        factory = getattr(w, "_lazy_factory", None)
+        if factory is None:
+            try:
+                factory = (self._tab_factories or {}).get(title)
+            except Exception:
+                factory = None
+        if factory is None:
+            return w
+        try:
+            self._tab_factories.pop(title, None)
+        except Exception:
+            pass
+        try:
+            real = factory()
+            try:
+                qt_i18n.translate_tree(real)
+            except Exception:
+                pass
+        except Exception as e:
+            try:
+                self._tab_factories[title] = factory
+            except Exception:
+                pass
+            try:
+                import crashlog as _cl
+                _cl.log_error(appcfg.data_dir(), f"tab.create_failed {title}", repr(e))
+            except Exception:
+                pass
+            return w
+        was_current = (self.tabs.currentIndex() == index)
+        blk = self.tabs.blockSignals(True)
+        try:
+            self.tabs.removeTab(index)
+            self.tabs.insertTab(index, real, title)
+        finally:
+            self.tabs.blockSignals(blk)
+        try:
+            if w is not None:
+                w.deleteLater()
+        except Exception:
+            pass
+        if was_current:
+            try:
+                self.tabs.setCurrentIndex(index)
+            except Exception:
+                pass
+        try:
+            self._place_tab_dot()
+            self._place_pending_dot()
+        except Exception:
+            pass
+        return real
+
+    def _owner_confirm_sig(self, orders, owner):
+        """当前号主订单里会影响待确认页展示的字段快照（其他号主的订单变化不算）。"""
+        rows = []
+        for o in orders or []:
+            try:
+                if o.get("owner") != owner:
+                    continue
+                rv = o.get("review") or {}
+                rows.append((
+                    str(o.get("orderId") or ""), o.get("status"), o.get("version"),
+                    o.get("submittedAt"), o.get("lockedAt"), o.get("returnedAt"),
+                    o.get("editor"), o.get("source"), o.get("groupKey"), order_group_name(o),
+                    o.get("tier"), o.get("count"), o.get("durationSec"),
+                    rv.get("status"), rv.get("checkedAt"), len(rv.get("hits") or ()),
+                    o.get("returnReason"), o.get("returnedKind"),
+                ))
+            except Exception:
+                continue
+        rows.sort(key=lambda x: x[0])
+        return tuple(rows)
+
+    def _refresh_confirm_if_visible(self, auto=True):
+        """待确认页正可见时才刷新（避免后台页无谓读盘/重排）。"""
+        try:
+            tab = self._find_tab("待确认", ensure=False)
+            if tab is not None and self.isVisible() and self.tabs.currentWidget() is tab:
+                try:
+                    tab.refresh(auto=bool(auto))
+                except TypeError:
+                    tab.refresh()
+        except Exception:
+            pass
+
+    def _auto_confirm_on_new(self, new_orders):
+        """通知轮询识别到新单：若号主开启了『新单自动确认』，交给待确认页后台自动确认（不限当前页）。"""
+        try:
+            if self.current.get("role") != "owner":
+                return
+            owner = self.current.get("name") or ""
+            ac = self.cfg.get("auto_confirm")
+            ent = ac.get(owner) if isinstance(ac, dict) else None
+            if not isinstance(ent, dict) or not ent.get("on"):
+                return
+            pend = [o for o in (new_orders or []) if isinstance(o, dict)
+                    and o.get("status") == "pending" and o.get("owner") == owner]
+            if not pend:
+                return
+            tab = self._find_tab("待确认", ensure=True)
+            if tab is not None and hasattr(tab, "process_new_orders"):
+                tab.process_new_orders(pend)
+        except Exception:
+            pass
+
     def _poke_watch_timer(self, timer):
         try:
             if timer is not None:
@@ -11720,12 +13446,8 @@ class MainWindow(QMainWindow):
             if role == "owner":
                 if self._notify_timer.isActive() and not self._notify_checking:
                     self._notify_poll()
-                tab = self._find_tab("待确认")
-                if tab is not None and self.isVisible() and self.tabs.currentWidget() is tab:
-                    try:
-                        tab.refresh(auto=True)
-                    except Exception:
-                        pass
+                else:
+                    self._refresh_confirm_if_visible()
             elif role == "editor":
                 if self._ret_timer.isActive() and not self._ret_checking:
                     self._ret_poll()
@@ -11785,6 +13507,10 @@ class MainWindow(QMainWindow):
         self._notify_checking = False
         owner = self.current.get("name") or ""
         orders = (payload or {}).get("orders") or []
+        sig = self._owner_confirm_sig(orders, owner)
+        prev_sig = getattr(self, "_notify_owner_sig", None)
+        self._notify_owner_sig = sig
+        owner_changed = (prev_sig is not None) and (sig != prev_sig)
         keys = self._owner_pending_keys(orders, owner)
         if not self._notify_baseline_ready:
             # 首次只记录基线，不响（软件刚启动 / 刚切到号主身份时已有待确认单不打扰）
@@ -11793,17 +13519,18 @@ class MainWindow(QMainWindow):
             return
         new_keys = [k for k in keys.keys() if k not in self._notify_seen]
         self._notify_seen = set(keys.keys())
-        if not new_keys:
-            return
-        # 有新的没查看的成片：在『待确认』标签右上角点亮红点（正停在待确认页时视为已查看，不点亮）
-        try:
-            _pt = self._find_tab("待确认")
-            if not (_pt is not None and self.tabs.currentWidget() is _pt):
-                self._set_pending_badge(True)
-        except Exception:
-            self._set_pending_badge(True)
         new_orders = [keys[k] for k in new_keys]
-        self._notify_new_orders(new_orders)
+        if new_orders:
+            try:
+                _pt = self._find_tab("待确认", ensure=False)
+                if not (_pt is not None and self.tabs.currentWidget() is _pt):
+                    self._set_pending_badge(True)
+            except Exception:
+                self._set_pending_badge(True)
+            self._notify_new_orders(new_orders)
+            self._auto_confirm_on_new(new_orders)
+        if new_orders or owner_changed:
+            self._refresh_confirm_if_visible(auto=True)
 
     def _notify_new_orders(self, new_orders):
         # 区分：号主发起返修 → 剪辑师修改后重新提交（返修重交），单独给号主更醒目的消息提醒
@@ -11878,11 +13605,14 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _find_tab(self, title):
+    def _find_tab(self, title, ensure=True):
         try:
             for i in range(self.tabs.count()):
                 if self.tabs.tabText(i) == title:
-                    return self.tabs.widget(i)
+                    w = self.tabs.widget(i)
+                    if ensure and w is not None and bool(w.property("_lazy_placeholder")):
+                        w = self._ensure_tab(index=i) or w
+                    return w
         except Exception:
             pass
         return None
@@ -11903,7 +13633,7 @@ class MainWindow(QMainWindow):
             if tab is not None:
                 self.tabs.setCurrentWidget(tab)
                 self._set_pending_badge(False)
-                tab.refresh()
+                tab.refresh(auto=True)
         except Exception:
             pass
 
@@ -12305,11 +14035,14 @@ class MainWindow(QMainWindow):
             pass
 
     def _on_tabs_changed(self):
-        """标签切换：重新定位红点；切到『待确认』页即视为已查看，清掉待确认红点。"""
+        """标签切换：懒加载当前页；重新定位红点；切到『待确认』页即视为已查看，清掉待确认红点。"""
         try:
+            if getattr(self, "_building_tabs", False):
+                return
+            self._ensure_tab(index=self.tabs.currentIndex())
             self._place_tab_dot()
             self._place_pending_dot()
-            tab = self._find_tab("待确认")
+            tab = self._find_tab("待确认", ensure=False)
             if tab is not None and self.tabs.currentWidget() is tab and getattr(self, "_pending_badge_on", False):
                 self._set_pending_badge(False)
         except Exception:
@@ -12450,7 +14183,8 @@ class MainWindow(QMainWindow):
             for i in range(self.tabs.count()):
                 w = self.tabs.widget(i)
                 for attr in ("worker", "claim_worker", "detect_worker", "scan_worker",
-                             "_groups_worker", "_orders_worker", "_clean_worker"):
+                             "_groups_worker", "_orders_worker", "_clean_worker",
+                             "_scan_worker", "_auto_confirm_worker"):
                     th = getattr(w, attr, None)
                     if th is None or not hasattr(th, "isRunning"):
                         continue
@@ -12870,7 +14604,14 @@ class MainWindow(QMainWindow):
                         _hw.close()
                     except Exception:
                         pass
+                _dev = getattr(w, "_detect_cancel", None)
+                if _dev is not None:
+                    try:
+                        _dev.set()
+                    except Exception:
+                        pass
                 for attr in ("worker", "claim_worker", "detect_worker", "scan_worker",
+                             "_scan_worker", "_auto_confirm_worker",
                              "_groups_worker", "_orders_worker", "_clean_worker"):
                     th = getattr(w, attr, None)
                     if th is None or not hasattr(th, "isRunning"):
@@ -12890,7 +14631,7 @@ class MainWindow(QMainWindow):
                         setattr(w, attr, None)
                     except Exception:
                         pass
-                for ta in ("timer", "tick"):
+                for ta in ("timer", "tick", "_scan_timer", "_boot_timer"):
                     tm = getattr(w, ta, None)
                     if tm is not None:
                         try:
@@ -12907,6 +14648,9 @@ class MainWindow(QMainWindow):
         self._stop_return_notify()
         self._stop_clean()
         role = self.current.get("role")
+        self._building_tabs = True
+        self._tab_factories = {}
+        self.tabs.blockSignals(True)
         self.tabs.setUpdatesEnabled(False)
         while self.tabs.count() > 0:
             w = self.tabs.widget(0)
@@ -12915,24 +14659,33 @@ class MainWindow(QMainWindow):
                 w.deleteLater()
         try:
             if role == "editor":
-                self.tabs.addTab(TaskHallTab(self), "任务大厅")
-                self.tabs.addTab(DeliverTab(self, "editor"), "交付成片")
-                self.tabs.addTab(StatsTab(self), "统计")
-                self.tabs.addTab(SettingsTab(self), "设置")
+                self._add_lazy_tab("任务大厅", lambda: TaskHallTab(self))
+                self._add_lazy_tab("交付成片", lambda: DeliverTab(self, "editor"))
+                self._add_lazy_tab("统计", lambda: StatsTab(self))
+                self._add_lazy_tab("设置", lambda: SettingsTab(self))
             elif role == "owner":
-                self.tabs.addTab(TaskHallTab(self), "任务大厅")
-                self.tabs.addTab(DeliverTab(self, "owner"), "号主自剪")
-                self.tabs.addTab(OwnerConfirmTab(self), "待确认")
-                self.tabs.addTab(StatsTab(self), "统计")
-                self.tabs.addTab(SettingsTab(self), "设置")
+                self._add_lazy_tab("任务大厅", lambda: TaskHallTab(self))
+                self._add_lazy_tab("交付", lambda: DeliverTab(self, "owner"))
+                self._add_lazy_tab("待确认", lambda: OwnerConfirmTab(self))
+                self._add_lazy_tab("统计", lambda: StatsTab(self))
+                self._add_lazy_tab("设置", lambda: SettingsTab(self))
             elif role == "admin":
                 self.tabs.addTab(AdminCenterTab(self), "管理中心")
             elif self._accounts_ready:
                 self.tabs.addTab(LoginPage(self), "登录")
             else:
                 self.tabs.addTab(SettingsTab(self), "设置")
+            if self.tabs.count() > 0:
+                self.tabs.setCurrentIndex(0)
         finally:
+            self.tabs.blockSignals(False)
+            self._building_tabs = False
             self.tabs.setUpdatesEnabled(True)
+        try:
+            if self.tabs.count() > 0:
+                self._ensure_tab(index=0)
+        except Exception:
+            pass
         try:
             self._pending_badge_on = False
             self._set_pending_badge(False)

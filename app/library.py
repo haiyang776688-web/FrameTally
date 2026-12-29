@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import struct
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,58 @@ SKIP_NAMES = {"Thumbs.db", "thumbs.db", "desktop.ini", ".DS_Store", ".meowload"}
 # path -> (mtime_ns, size, target Path|None)
 _LNK_CACHE = {}
 _GROUP_SCAN_CACHE = {}
+_GROUP_SCAN_LOCK = threading.Lock()
+_GROUP_SCAN_BG = set()          # 正在后台刷新的缓存键（避免重复起线程）
+_GROUP_SCAN_GEN = 0             # 任务写操作清缓存时 +1；后台刷新线程发现代数变了就丢弃结果
+_GROUP_DISK_VER = 1
+_GROUP_DISK_MAX_AGE = 7 * 24 * 3600.0   # 落盘缓存最长沿用 7 天
+
+
+def _group_cache_dir() -> Path:
+    """客群扫描缓存目录（本机 data/cache/group_scan，只写本机、不写共享盘）。"""
+    try:
+        from config import data_dir
+        return Path(data_dir()) / "cache" / "group_scan"
+    except Exception:
+        import tempfile
+        return Path(tempfile.gettempdir()) / "deliver_app_cache" / "group_scan"
+
+
+def _group_cache_file(root_key: str, owner: str) -> Path:
+    h = hashlib.sha1(f"{root_key}|{owner or ''}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return _group_cache_dir() / f"gs_{h}.json"
+
+
+def _load_group_disk_cache(root_key: str, owner: str):
+    """读取本机落盘的客群扫描缓存；返回 (rows, saved_ts) 或 (None, 0.0)。"""
+    p = _group_cache_file(root_key, owner)
+    try:
+        st = p.stat()
+        if time.time() - st.st_mtime > _GROUP_DISK_MAX_AGE:
+            return None, 0.0
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("v") != _GROUP_DISK_VER:
+            return None, 0.0
+        if data.get("root") != root_key or data.get("owner") != (owner or ""):
+            return None, 0.0
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return None, 0.0
+        return rows, float(data.get("savedAt") or st.st_mtime)
+    except Exception:
+        return None, 0.0
+
+
+def _save_group_disk_cache(root_key: str, owner: str, rows: list):
+    try:
+        p = _group_cache_file(root_key, owner)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"v": _GROUP_DISK_VER, "root": root_key, "owner": owner or "",
+                                   "savedAt": time.time(), "rows": rows}, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(p))
+    except Exception:
+        pass
 
 
 def _lnk_cstr(b: bytes, off: int, unicode_: bool) -> str:
@@ -212,14 +265,24 @@ def resolve_lnk(path) -> Path | None:
         import pythoncom
         import win32com.client
         pythoncom.CoInitialize()
+        tp = ""
         try:
-            sh = win32com.client.Dispatch("WScript.Shell")
-            sc = sh.CreateShortcut(p)
-            tp = (sc.TargetPath or "").strip()
-            if tp:
-                cands.append(Path(os.path.expandvars(tp)))
+            sh = None
+            sc = None
+            try:
+                sh = win32com.client.Dispatch("WScript.Shell")
+                sc = sh.CreateShortcut(p)
+                tp = (sc.TargetPath or "").strip()
+            finally:
+                # 重要：必须在 CoUninitialize 之前释放全部 COM 对象引用。
+                # 否则线程撤销 COM 公寓后再析构 sh/sc → 释放已失效的 IUnknown →
+                # "Win32 exception occurred releasing IUnknown" / 访问违例（后台扫描任务时偶发闪退）。
+                sc = None
+                sh = None
         finally:
             pythoncom.CoUninitialize()
+        if tp:
+            cands.append(Path(os.path.expandvars(tp)))
     except Exception:
         pass
     # 2) 二进制 LinkInfo
@@ -460,6 +523,95 @@ def task_key(owner: str, date_dir: str, base_name: str) -> str:
     return hashlib.sha1(raw).hexdigest()[:16]
 
 
+# ---------------- 重复文件夹（同客群同日多个同名/仅括号不同的文件夹）独立 task_key 支持（v2.0.2）
+# 背景：task_key 只由 号主|日期目录|去括号基础名 决定。两个文件夹如「（甲）12.11示例客户群…」和新建的
+# 「12.11示例客户群…」可以同目录共存，但去括号后基础名相同 → 算出同一个 task_key → 共用同一个领取记录
+# 文件，后来者领取会把前者的记录覆盖（标签/本地路径丢失、加标签报“任务已被他人领取”）。
+# 解决：扫描时同组重复项里保留一个用原 key，其余加稳定后缀「~8位」（文件夹 inode/创建时间，改名不变）。
+
+def _folder_id(p) -> str:
+    """文件夹稳定标识（改名不变）：优先 NTFS 文件索引 st_ino，取不到再用创建时间 st_ctime_ns。"""
+    try:
+        st = os.stat(str(p))
+        ino = int(getattr(st, "st_ino", 0) or 0)
+        if ino:
+            raw = f"ino:{ino}"
+        else:
+            raw = f"ct:{getattr(st, 'st_ctime_ns', 0)}"
+    except Exception:
+        raw = str(p)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def _key_split_dup(key: str):
+    """拆出 task_key 的重复文件夹后缀：'<base>~<id>' -> ('<base>', '<id>')。"""
+    k = str(key or "")
+    if "~" in k:
+        a, b = k.split("~", 1)
+        return a, b
+    return k, ""
+
+
+def key_carry_dup(old_key: str, new_base_key: str) -> str:
+    """移动/重命名/加急等重算 task_key 时保留原 key 的重复文件夹后缀（避免与同名文件夹再撞键）。"""
+    _b, suf = _key_split_dup(old_key)
+    return f"{new_base_key}~{suf}" if suf else new_base_key
+
+
+def _claim_rec_matches(rec, name: str) -> bool:
+    """领取记录是否对应当前文件夹名：优先 newName/currentName；originalName 只认未领取/已放弃的旧记录，
+    避免把同基础名另一个（已领取的）文件夹的记录错配给未领取的文件夹。"""
+    if not isinstance(rec, dict) or not name:
+        return True
+    cur = [str(rec.get(k) or "") for k in ("newName", "currentName")]
+    if name in cur:
+        return True
+    orig = str(rec.get("originalName") or "")
+    if not orig:
+        return not any(cur)   # 记录没有任何名字信息（极简/旧记录）→ 视为匹配
+    if orig != name:
+        return False
+    if rec.get("claimedBy") and rec.get("status") != "released":
+        return False
+    return True
+
+
+def _resolve_claim_key(shared, key: str, new_name: str, parent_dir, new_path, orig_name: str = "") -> str:
+    """领取/指派写记录前的 key 防撞：同 key 已被另一个仍在盘上的文件夹的活跃记录占用时，
+    给本文件夹分配带稳定后缀的独立 key（~8位），绝不覆盖对方记录。"""
+    k = str(key or "")
+    if not k or "~" in k:
+        return k
+    try:
+        ex = _read_json(shared.claim_path(k), None)
+    except Exception:
+        ex = None
+    if not (isinstance(ex, dict) and ex.get("claimedBy")):
+        return k
+    ex_name = str(ex.get("newName") or ex.get("currentName") or "")
+    if not ex_name or ex_name in (new_name, orig_name):
+        return k
+    try:
+        if not (Path(parent_dir) / ex_name).exists():
+            return k
+    except Exception:
+        return k
+    fid = _folder_id(new_path if new_path is not None else parent_dir)
+    cand = f"{k}~{fid}"
+    n = 2
+    while True:
+        try:
+            r2 = _read_json(shared.claim_path(cand), None)
+        except Exception:
+            r2 = None
+        if not isinstance(r2, dict):
+            return cand
+        if _claim_rec_matches(r2, new_name):
+            return cand
+        cand = f"{k}~{fid}{n}"
+        n += 1
+
+
 def _resolve_group_for_info(shared, owner, info, groups=None):
     """把任务解析出的候选群键解析成 groups.json 实际使用的客户群键（复购归并 / 兼容旧键）。"""
     gk = (info.get("group_key") or "").strip()
@@ -567,8 +719,143 @@ def scan_tasks(shared, cfg, days_back: int = 0, progress_cb=None, dates=None):
                 })
             if progress_cb:
                 progress_cb(oi, f"扫描 {oname} {dt.month}月{dt.day}日 …")
+    # v2.0.2：同一 (号主, 日期目录, 基础名) 出现多个文件夹（如「（甲）12.11示例客户群…」与新建「12.11示例客户群…」）时，
+    # 它们的 task_key 相同、会共用同一个领取记录：保留一个用原 key（优先已有领取记录且记录名 == 该文件夹名），
+    # 其余加稳定后缀「~8位」（文件夹 inode/创建时间，改名不变），各自独立记录、互不覆盖。
+    by_tk = {}
+    for it in items:
+        by_tk.setdefault(it["task_key"], []).append(it)
+    for tk, grp in by_tk.items():
+        if len(grp) < 2:
+            continue
+        keeper = None
+        try:
+            rec = _read_json(shared.claim_path(tk), None)
+        except Exception:
+            rec = None
+        if isinstance(rec, dict):
+            rn = str(rec.get("newName") or rec.get("currentName") or "")
+            for it in grp:
+                if rn and it["name"] == rn:
+                    keeper = it
+                    break
+        if keeper is None:
+            keeper = sorted(grp, key=lambda x: x["name"])[0]
+        used_k = {keeper["task_key"]}
+        for it in grp:
+            if it is keeper:
+                continue
+            fid = _folder_id(it.get("path") or "")
+            nk = f"{tk}~{fid}"
+            n = 2
+            while nk in used_k:
+                nk = f"{tk}~{fid}{n}"
+                n += 1
+            used_k.add(nk)
+            it["task_key"] = nk
+            it["task_key_base"] = tk
+        keeper["task_key_base"] = tk
     items.sort(key=lambda x: (bool(x["claimed_by"]), x["date"] == today, x["owner"], x["name"]))
     return items
+
+
+def _scan_groups_raw(shared, owner: str = "") -> list:
+    """真正扫描共享盘任务目录（网络 I/O）：返回原始客群行列表（含 _claimer / _bk 辅助字段）。"""
+    accts = shared.load_accounts()
+    owners = accts.get("owners", [])
+    editors = [e.get("name", "") for e in accts.get("editors", []) if e.get("name")]
+    owner_names = [o.get("name", "") for o in owners if o.get("name")]
+    try:
+        groups_snap = shared.load_groups().get("groups", {})
+    except Exception:
+        groups_snap = {}
+    found_raw = []
+    for o in owners:
+        oname = o.get("name", "")
+        if owner and oname != owner:
+            continue
+        oroot = shared.owner_root(oname)
+        if not oroot.is_dir():
+            continue
+        day_dirs = []
+        seen_paths = set()
+        for m in _iter_month_dirs(oroot):
+            for dd in _iter_day_dirs(m["path"]):
+                key = str(Path(dd["path"]))
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    day_dirs.append(dd)
+        # 兼容无月份层（如 D:\交付盘\张三\12.20\任务包）
+        for dd in _iter_day_dirs(oroot):
+            key = str(Path(dd["path"]))
+            if key not in seen_paths:
+                seen_paths.add(key)
+                day_dirs.append(dd)
+        for dd in day_dirs:
+            try:
+                entries = list(Path(dd["path"]).iterdir())
+                dir_mt = Path(dd["path"]).stat().st_mtime
+            except OSError:
+                continue
+            for ep in entries:
+                raw = ep.name
+                if raw in SKIP_NAMES or raw.startswith("_") or raw.startswith("."):
+                    continue
+                try:
+                    is_lnk = ep.is_file() and raw.lower().endswith(".lnk")
+                    if not ep.is_dir() and not is_lnk:
+                        continue
+                except OSError:
+                    continue
+                info = naming.analyze(raw, editors=editors, owners=owner_names)
+                gk = _resolve_group_for_info(shared, oname, info, groups_snap)
+                if not gk:
+                    continue
+                # 共享盘里「当日手动领取」：括号是领取人本人，且任务目录/快捷方式当天被改名修改
+                # （或日期目录本身就是今天）。用于交付页优先展示手动领取任务的客群。
+                try:
+                    ep_mt = ep.stat().st_mtime
+                except OSError:
+                    ep_mt = 0.0
+                claimed_today = False
+                try:
+                    _td = date.today()
+                    for _mt in (ep_mt, dir_mt):
+                        if _mt and datetime.fromtimestamp(_mt).date() == _td:
+                            claimed_today = True
+                            break
+                except Exception:
+                    claimed_today = False
+                found_raw.append({
+                    "groupKey": gk,
+                    "groupName": (info.get("group_name") or gk).strip(),
+                    "owner": oname,
+                    "month": dd.get("month") or 0,
+                    "day": dd.get("day") or 0,
+                    "dateDir": dd.get("name") or "",
+                    "baseName": info.get("base_name") or "",
+                    "claimedToday": claimed_today,
+                    "_claimer": info.get("claimer") or "",
+                    "_bk": info.get("bracket_kind") or "",
+                })
+    return found_raw
+
+
+def _group_scan_bg_refresh(shared, ck, root_key: str, owner: str, gen: int):
+    """后台线程刷新过期缓存（不阻塞调用方）；期间若有任务写操作清了缓存则丢弃结果。"""
+    try:
+        rows = _scan_groups_raw(shared, owner)
+        with _GROUP_SCAN_LOCK:
+            if gen != _GROUP_SCAN_GEN:
+                return
+            _GROUP_SCAN_CACHE[ck] = (time.time(), rows)
+        _save_group_disk_cache(root_key, owner, rows)
+    except Exception:
+        pass
+    finally:
+        with _GROUP_SCAN_LOCK:
+            if gen == _GROUP_SCAN_GEN:
+                _GROUP_SCAN_BG.discard(ck)
 
 
 def scan_groups(shared, owner: str = "", editor: str = "", ttl: float = 30.0, keep_all: bool = False):
@@ -580,97 +867,55 @@ def scan_groups(shared, owner: str = "", editor: str = "", ttl: float = 30.0, ke
     keep_all=True：不去重，返回全部任务目录（同一归并键可能有多个期次目录，如 12.5/12.11 示例客户群），
     调用方自行按需挑选（缓存复用同一次扫描，不额外扫盘）。
 
-    缓存按 (共享盘根, 号主) 存整份原始扫描结果，editor 过滤在缓存结果上做：
-    交付页同时需要「某剪辑师的任务」和「号主全部客群」时只扫一次网络。ttl=0 强制重扫。
+    缓存分三层：
+    - 进程内存（ttl 秒内直接命中，原来的行为）；
+    - 本机磁盘落盘缓存（data/cache/group_scan，冷启动/重启后先用上次结果立即返回，不扫共享盘；
+      若落盘结果已过期，则同时起后台线程重扫共享盘，下次调用即为最新——冷启动先用缓存再后台更新）；
+    - 都没有时才同步扫共享盘。ttl=0 强制同步重扫；任务改名/移动/删除等写操作会清掉内存+落盘缓存。
     """
     try:
         root_key = str(Path(shared.root).resolve())
     except Exception:
         root_key = str(shared.root)
-    ck = (root_key, owner or "")
+    owner = owner or ""
+    ck = (root_key, owner)
     now = time.time()
-    hit = _GROUP_SCAN_CACHE.get(ck) if ttl and ttl > 0 else None
-    if hit and now - hit[0] <= ttl:
-        found_raw = hit[1]
-    else:
-        accts = shared.load_accounts()
-        owners = accts.get("owners", [])
-        editors = [e.get("name", "") for e in accts.get("editors", []) if e.get("name")]
-        owner_names = [o.get("name", "") for o in owners if o.get("name")]
+    found_raw = None
+    spawn_bg = False
+    gen_now = 0
+    with _GROUP_SCAN_LOCK:
+        hit = _GROUP_SCAN_CACHE.get(ck) if ttl and ttl > 0 else None
+        if hit is not None and (now - hit[0]) <= ttl:
+            found_raw = hit[1]
+    if found_raw is None and ttl and ttl > 0:
+        rows, saved_ts = _load_group_disk_cache(root_key, owner)
+        if rows is not None:
+            found_raw = rows
+            fresh_enough = (now - saved_ts) <= ttl
+            with _GROUP_SCAN_LOCK:
+                # 内存时间记“本次命中时刻”：同一轮里紧接着的 keep_all=True 第二次调用直接命中内存，
+                # 不再重复读盘解析同一份缓存；过期时仍由下面的后台线程负责重扫并刷新内存/落盘。
+                _GROUP_SCAN_CACHE[ck] = (now, rows)
+                if not fresh_enough and ck not in _GROUP_SCAN_BG:
+                    _GROUP_SCAN_BG.add(ck)
+                    gen_now = _GROUP_SCAN_GEN
+                    spawn_bg = True
+    if found_raw is None:
+        gen_now = _GROUP_SCAN_GEN
+        found_raw = _scan_groups_raw(shared, owner)
+        with _GROUP_SCAN_LOCK:
+            if gen_now == _GROUP_SCAN_GEN:
+                _GROUP_SCAN_CACHE[ck] = (time.time(), found_raw)
+        if gen_now == _GROUP_SCAN_GEN:
+            _save_group_disk_cache(root_key, owner, found_raw)
+    elif spawn_bg:
         try:
-            groups_snap = shared.load_groups().get("groups", {})
+            threading.Thread(target=_group_scan_bg_refresh,
+                             args=(shared, ck, root_key, owner, gen_now),
+                             name="GroupScanRefresh", daemon=True).start()
         except Exception:
-            groups_snap = {}
-        found_raw = []
-        for o in owners:
-            oname = o.get("name", "")
-            if owner and oname != owner:
-                continue
-            oroot = shared.owner_root(oname)
-            if not oroot.is_dir():
-                continue
-            day_dirs = []
-            seen_paths = set()
-            for m in _iter_month_dirs(oroot):
-                for dd in _iter_day_dirs(m["path"]):
-                    key = str(Path(dd["path"]))
-                    if key not in seen_paths:
-                        seen_paths.add(key)
-                        day_dirs.append(dd)
-            # 兼容无月份层（如 D:\交付盘\张三\12.20\任务包）
-            for dd in _iter_day_dirs(oroot):
-                key = str(Path(dd["path"]))
-                if key not in seen_paths:
-                    seen_paths.add(key)
-                    day_dirs.append(dd)
-            for dd in day_dirs:
-                try:
-                    entries = list(Path(dd["path"]).iterdir())
-                    dir_mt = Path(dd["path"]).stat().st_mtime
-                except OSError:
-                    continue
-                for ep in entries:
-                    raw = ep.name
-                    if raw in SKIP_NAMES or raw.startswith("_") or raw.startswith("."):
-                        continue
-                    try:
-                        is_lnk = ep.is_file() and raw.lower().endswith(".lnk")
-                        if not ep.is_dir() and not is_lnk:
-                            continue
-                    except OSError:
-                        continue
-                    info = naming.analyze(raw, editors=editors, owners=owner_names)
-                    gk = _resolve_group_for_info(shared, oname, info, groups_snap)
-                    if not gk:
-                        continue
-                    # 共享盘里「当日手动领取」：括号是领取人本人，且任务目录/快捷方式当天被改名修改
-                    # （或日期目录本身就是今天）。用于交付页优先展示手动领取任务的客群。
-                    try:
-                        ep_mt = ep.stat().st_mtime
-                    except OSError:
-                        ep_mt = 0.0
-                    claimed_today = False
-                    try:
-                        _td = date.today()
-                        for _mt in (ep_mt, dir_mt):
-                            if _mt and datetime.fromtimestamp(_mt).date() == _td:
-                                claimed_today = True
-                                break
-                    except Exception:
-                        claimed_today = False
-                    found_raw.append({
-                        "groupKey": gk,
-                        "groupName": (info.get("group_name") or gk).strip(),
-                        "owner": oname,
-                        "month": dd.get("month") or 0,
-                        "day": dd.get("day") or 0,
-                        "dateDir": dd.get("name") or "",
-                        "baseName": info.get("base_name") or "",
-                        "claimedToday": claimed_today,
-                        "_claimer": info.get("claimer") or "",
-                        "_bk": info.get("bracket_kind") or "",
-                    })
-        _GROUP_SCAN_CACHE[ck] = (now, found_raw)
+            with _GROUP_SCAN_LOCK:
+                _GROUP_SCAN_BG.discard(ck)
     if editor:
         found = [x for x in found_raw
                  if x.get("_bk") in ("editor", "owner") and x.get("_claimer") == editor]
@@ -690,8 +935,20 @@ def scan_groups(shared, owner: str = "", editor: str = "", ttl: float = 30.0, ke
 
 
 def invalidate_group_scan():
-    """任务改名/移动/删除等操作后清掉客户群扫描缓存（下次后台重新扫描）。"""
-    _GROUP_SCAN_CACHE.clear()
+    """任务改名/移动/删除等操作后清掉客户群扫描缓存（内存 + 本机落盘，下次重新扫描）。"""
+    global _GROUP_SCAN_GEN
+    with _GROUP_SCAN_LOCK:
+        _GROUP_SCAN_GEN += 1
+        _GROUP_SCAN_CACHE.clear()
+        _GROUP_SCAN_BG.clear()
+    try:
+        for p in _group_cache_dir().glob("gs_*.json"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 class CopyCancelled(Exception):
@@ -808,8 +1065,6 @@ def local_dir_for(cfg, item_or_date_dir: str, date_dir_label: str, folder_name: 
     if folder not in parts:
         parts.append(folder)
     return root.joinpath(*parts)
-
-
 def claim_task(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite",
                progress_cb=None, copy_enabled: bool = True, cancel_event=None):
     """领取：改名（加（剪辑师）前缀）+ 写领取记录 + 登记客户群/合同 + 复制到本地。
@@ -849,8 +1104,10 @@ def claim_task(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite
         contract = None
         g = None
 
+    # v2.0.2：同 key 已有另一个仍在盘上的文件夹的活跃领取记录（同名重复文件夹）→ 分配独立后缀 key，不覆盖
+    key = _resolve_claim_key(shared, item.get("task_key") or "", new_name, orig.parent, new_path, orig.name)
     rec = {
-        "taskKey": item["task_key"], "owner": item["owner"], "date": item["date"],
+        "taskKey": key, "owner": item["owner"], "date": item["date"],
         "dateDir": item["date_dir"], "originalName": item["name"], "newName": new_name,
         "baseName": base, "claimedBy": editor, "claimedAt": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "status": "active",
@@ -860,14 +1117,14 @@ def claim_task(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite
         "contractId": contract["id"] if contract else "",
         "localPath": "", "copyStatus": "disabled" if not copy_enabled else "pending", "copyError": "",
     }
-    old_rec = _read_json(shared.claim_path(item["task_key"]), None)
+    old_rec = _read_json(shared.claim_path(key), None)
     if isinstance(old_rec, dict) and old_rec:
         hist = list(old_rec.get("history") or [])
         snap = {k: v for k, v in old_rec.items() if k != "history"}
         snap["archivedAt"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         hist.append(snap)
         rec["history"] = hist[-20:]
-    shared.save_claim(item["task_key"], rec)
+    shared.save_claim(key, rec)
 
     local_dest = None
     copied = False
@@ -880,9 +1137,9 @@ def claim_task(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite
             if dest.exists() and copy_mode == "skip":
                 rec["copyStatus"] = "skipped"
                 rec["localPath"] = str(dest)
-                shared.save_claim(item["task_key"], rec)
+                shared.save_claim(key, rec)
                 return {"ok": True, "new_name": new_name, "local_path": str(dest),
-                        "copied": True, "skipped": True, "error": ""}
+                        "copied": True, "skipped": True, "error": "", "taskKey": key}
             if dest.exists() and copy_mode == "keepboth":
                 dest = dest.with_name(dest.name + "_" + datetime.now().strftime("%H%M%S"))
             assert real is not None
@@ -894,21 +1151,22 @@ def claim_task(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite
             copied = True
             rec["localPath"] = str(dest)
             rec["copyStatus"] = "copied"
-            shared.save_claim(item["task_key"], rec)
+            shared.save_claim(key, rec)
         except CopyCancelled:
             rec["localPath"] = ""
             rec["copyStatus"] = "cancelled"
             rec["copyError"] = "已中断复制"
-            shared.save_claim(item["task_key"], rec)
+            shared.save_claim(key, rec)
             return {"ok": True, "cancelled": True, "new_name": new_name,
-                    "local_path": "", "copied": False, "error": ""}
+                    "local_path": "", "copied": False, "error": "", "taskKey": key}
         except Exception as e:
             err = str(e)
             rec["copyStatus"] = "failed"
             rec["copyError"] = err
-            shared.save_claim(item["task_key"], rec)
+            shared.save_claim(key, rec)
     return {"ok": True, "new_name": new_name,
-            "local_path": str(local_dest) if local_dest else "", "copied": copied, "error": err}
+            "local_path": str(local_dest) if local_dest else "", "copied": copied, "error": err,
+            "taskKey": key}
 
 
 # ================================================================ 任务大厅操作
@@ -929,25 +1187,31 @@ def _now_ts():
 
 
 def _find_claim_record(shared, item):
-    """按 taskKey 找领取记录；找不到再按盘上当前名字反查。返回 (rec, path) 或 (None, None)。"""
+    """按 taskKey 找领取记录；key 不命中或记录与当前文件夹名对不上时，再按盘上名字反查。
+    返回 (rec, path) 或 (None, None)。"""
     key = item.get("task_key") or ""
+    name = item.get("name") or ""
     if key:
         p = shared.claim_path(key)
         rec = _read_json(p, None)
-        if isinstance(rec, dict):
+        if isinstance(rec, dict) and _claim_rec_matches(rec, name):
             return rec, p
-    name = item.get("name") or ""
+    if not name:
+        return None, None
     try:
         files = list(shared.claims_dir.glob("*.json"))
     except OSError:
         files = []
+    best = None
     for p in files:
         rec = _read_json(p, None)
-        if isinstance(rec, dict) and name and (
-            rec.get("newName") == name or rec.get("currentName") == name or rec.get("originalName") == name
-        ):
+        if not isinstance(rec, dict):
+            continue
+        if name in (rec.get("newName"), rec.get("currentName")):
             return rec, p
-    return None, None
+        if rec.get("originalName") == name and _claim_rec_matches(rec, name):
+            best = (rec, p)
+    return best if best else (None, None)
 
 
 def _claim_history_with(old_rec, rec):
@@ -1122,6 +1386,14 @@ def _migrate_claim(shared, old_key, old_name, new_key, updater=None):
     return rec
 
 
+ADMIN_ACTOR = "管理员"
+
+
+def _admin_ok(actor: str, item: dict) -> bool:
+    """管理员虚拟身份可操作任意号主名下任务。"""
+    return actor == ADMIN_ACTOR or actor == item.get("owner")
+
+
 def release_task(shared, item: dict, actor: str, admin: bool = False, reason: str = ""):
     """放弃任务：恢复原客群名称（让其他人可再领），保留领取记录并标为 released。
 
@@ -1137,7 +1409,7 @@ def release_task(shared, item: dict, actor: str, admin: bool = False, reason: st
     if not claimer:
         raise RuntimeError("该任务当前未被领取，无需放弃")
     if admin:
-        if actor != item.get("owner"):
+        if actor != item.get("owner") and actor != ADMIN_ACTOR:
             raise RuntimeError("只能放弃自己号主名下的任务")
     elif claimer != actor:
         raise RuntimeError(f"该任务由「{claimer}」领取，只能由本人或对应号主放弃")
@@ -1206,12 +1478,14 @@ def release_task(shared, item: dict, actor: str, admin: bool = False, reason: st
 
 
 def assign_task(shared, item: dict, editor: str, by_owner: str):
-    """号主把自己名下的未领任务指派给某位剪辑师：改名为（剪辑师）原名 + 写领取记录（不复制本地）。"""
-    if by_owner != item.get("owner"):
+    """把号主自己名下的未领任务指派给某位剪辑师或号主：改名为（对方）原名 + 写领取记录（不复制本地）。"""
+    if by_owner != item.get("owner") and by_owner != ADMIN_ACTOR:
         raise RuntimeError("只能指派自己号主名下的任务")
     editors, owners = _acct_names(shared)
-    if not editor or editor not in editors:
-        raise RuntimeError(f"剪辑师「{editor}」不在账号名单里，请号主先到『设置』里添加该剪辑师")
+    if by_owner != ADMIN_ACTOR and editor and editor == by_owner:
+        raise RuntimeError("不能指派给自己，请直接对自己点『领取』")
+    if not editor or (editor not in editors and editor not in owners):
+        raise RuntimeError(f"「{editor or '（空）'}」不在账号名单里（需为设置里已添加的剪辑师或号主）")
     orig = Path(item["path"])
     if not orig.exists():
         raise FileNotFoundError("任务目录/快捷方式已不存在（可能已被移动或删除）")
@@ -1239,9 +1513,11 @@ def assign_task(shared, item: dict, editor: str, by_owner: str):
             full_name=info.get("group_name", ""))
     except Exception:
         contract = None
-    old_rec = _read_json(shared.claim_path(item["task_key"]), None)
+    # v2.0.2：同名重复文件夹防撞（不覆盖另一个仍在盘上的文件夹的领取记录）
+    key = _resolve_claim_key(shared, item.get("task_key") or "", new_name, orig.parent, new_path, orig.name)
+    old_rec = _read_json(shared.claim_path(key), None)
     rec = {
-        "taskKey": item["task_key"], "owner": item["owner"], "date": item["date"],
+        "taskKey": key, "owner": item["owner"], "date": item["date"],
         "dateDir": item["date_dir"], "originalName": orig.name, "newName": new_name,
         "baseName": base, "claimedBy": editor, "claimedAt": _now_ts(),
         "status": "active", "assignedBy": by_owner, "assignedAt": _now_ts(),
@@ -1252,13 +1528,15 @@ def assign_task(shared, item: dict, editor: str, by_owner: str):
         "localPath": "", "copyStatus": "assigned", "copyError": "",
     }
     rec["history"] = _claim_history_with(old_rec, rec)
-    shared.save_claim(item["task_key"], rec)
+    shared.save_claim(key, rec)
     shared.log_op("assign", by_owner, {
         "owner": item["owner"], "from": orig.name, "to": new_name,
-        "editor": editor, "taskKey": item["task_key"],
+        "editor": editor, "taskKey": key,
+        "assigneeRole": "owner" if editor in owners else "editor",
     })
     return {"ok": True, "old_name": orig.name, "new_name": new_name, "editor": editor,
-            "path": str(new_path), "local_path": "", "copied": False, "error": ""}
+            "path": str(new_path), "local_path": "", "copied": False, "error": "",
+            "taskKey": key}
 
 
 def fetch_assigned_local(shared, cfg, item: dict, editor: str, copy_mode: str = "overwrite",
@@ -1330,7 +1608,7 @@ def move_task(shared, item: dict, target_date, actor: str):
     """号主把任务移动到目标日期目录（今天/明天/后天/指定日期；跨月自动建月份/日期目录）。"""
     # 号主可移动自己名下的任务；剪辑师只能移动本人已领取的任务（与任务大厅『移动』按钮一致）
     claimed_by = (item.get("claimed_by") or "").strip()
-    if actor != item.get("owner") and actor != claimed_by:
+    if actor != item.get("owner") and actor != claimed_by and actor != ADMIN_ACTOR:
         rec0, _p0 = _find_claim_record(shared, item)
         if not (isinstance(rec0, dict) and rec0.get("claimedBy") == actor and rec0.get("status") != "released"):
             raise RuntimeError("只能操作自己号主名下的任务，或自己已领取的任务")
@@ -1351,7 +1629,7 @@ def move_task(shared, item: dict, target_date, actor: str):
     os.rename(orig, new_path)
     _LNK_CACHE.clear(); invalidate_group_scan()
     base = item.get("base_name") or naming.analyze(orig.name)["base_name"]
-    new_key = task_key(item["owner"], ddir.name, base)
+    new_key = key_carry_dup(item.get("task_key") or "", task_key(item["owner"], ddir.name, base))
     rec = _migrate_claim(shared, item["task_key"], orig.name, new_key, lambda r: r.update({
         "date": target_date.isoformat(), "dateDir": ddir.name, "currentName": orig.name,
     }))
@@ -1366,7 +1644,7 @@ def move_task(shared, item: dict, target_date, actor: str):
 
 def rename_task(shared, item: dict, new_name: str, actor: str):
     """号主重命名任务目录/快捷方式（校验非法字符与重名；同步领取记录）。"""
-    if actor != item.get("owner"):
+    if actor != item.get("owner") and actor != ADMIN_ACTOR:
         raise RuntimeError("只能操作自己号主名下的任务")
     orig = Path(item["path"])
     if not orig.exists():
@@ -1395,7 +1673,7 @@ def rename_task(shared, item: dict, new_name: str, actor: str):
     info = naming.analyze(new_name, editors=editors, owners=owners)
     new_base = info.get("base_name") or new_name
     new_claimer = info.get("claimer") if info.get("bracket_kind") in ("editor", "owner") else ""
-    new_key = task_key(item["owner"], item["date_dir"], new_base)
+    new_key = key_carry_dup(item.get("task_key") or "", task_key(item["owner"], item["date_dir"], new_base))
 
     def _upd(rec):
         rec["baseName"] = new_base
@@ -1434,7 +1712,7 @@ def set_urgent(shared, item: dict, actor: str, urgent: bool = True):
     加急12.5示例客户群一个月   -> 12.5示例客户群一个月
     加急前缀不参与客户群归并键（task_key 不变），领取记录 currentName/newName 同步更新。
     """
-    if actor != item.get("owner"):
+    if actor != item.get("owner") and actor != ADMIN_ACTOR:
         raise RuntimeError("只能操作自己号主名下的任务")
     orig = Path(item["path"])
     if not orig.exists():
@@ -1473,7 +1751,7 @@ def set_urgent(shared, item: dict, actor: str, urgent: bool = True):
     old_key = item.get("task_key") or task_key(
         item["owner"], item["date_dir"],
         naming.analyze(orig.name, editors=editors, owners=owners).get("base_name") or orig.name)
-    new_key = task_key(item["owner"], item["date_dir"], new_base)
+    new_key = key_carry_dup(old_key, task_key(item["owner"], item["date_dir"], new_base))
 
     def _upd(rec):
         rec["currentName"] = new_name
@@ -1493,7 +1771,7 @@ def set_urgent(shared, item: dict, actor: str, urgent: bool = True):
 
 def delete_task(shared, item: dict, actor: str, soft: bool = True):
     """号主删除任务：默认软删除到 _系统/_回收站（保留任务目录/快捷方式 + 领取记录 + 元数据，可手动恢复）。"""
-    if actor != item.get("owner"):
+    if actor != item.get("owner") and actor != ADMIN_ACTOR:
         raise RuntimeError("只能操作自己号主名下的任务")
     orig = Path(item["path"])
     if not orig.exists():
@@ -1569,7 +1847,7 @@ def restore_task(shared, name: str, actor: str = ""):
     except Exception:
         meta = {}
     item = meta.get("item") or {}
-    if actor and item.get("owner") and actor != item.get("owner"):
+    if actor and actor != ADMIN_ACTOR and item.get("owner") and actor != item.get("owner"):
         raise RuntimeError("只能恢复自己号主名下的任务")
     orig_s = str(meta.get("originalPath") or item.get("path") or "").strip()
     if not orig_s:
@@ -1612,7 +1890,7 @@ def restore_task(shared, name: str, actor: str = ""):
 
 def repair_shortcut(shared, item: dict, target_dir, actor: str):
     """修复快捷方式(.lnk)目标：把目标改到指定素材目录，并同步领取记录里的 realPath。"""
-    if actor != item.get("owner"):
+    if actor != item.get("owner") and actor != ADMIN_ACTOR:
         raise RuntimeError("只能操作自己号主名下的任务")
     if not item.get("is_lnk"):
         raise ValueError("该任务不是快捷方式（.lnk），无需修复")
@@ -1627,11 +1905,18 @@ def repair_shortcut(shared, item: dict, target_dir, actor: str):
         import win32com.client
         pythoncom.CoInitialize()
         try:
-            sh = win32com.client.Dispatch("WScript.Shell")
-            sc = sh.CreateShortcut(str(lnk))
-            sc.TargetPath = str(target_dir)
-            sc.WorkingDirectory = str(target_dir)
-            sc.Save()
+            sh = None
+            sc = None
+            try:
+                sh = win32com.client.Dispatch("WScript.Shell")
+                sc = sh.CreateShortcut(str(lnk))
+                sc.TargetPath = str(target_dir)
+                sc.WorkingDirectory = str(target_dir)
+                sc.Save()
+            finally:
+                # 释放 COM 引用必须在 CoUninitialize 之前（否则释放已失效的 IUnknown → 访问违例）
+                sc = None
+                sh = None
         finally:
             pythoncom.CoUninitialize()
     except Exception as e:
